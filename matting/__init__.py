@@ -1,0 +1,1 @@
+"""Matting modules (BiRefNet-HR)."""

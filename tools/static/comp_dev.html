@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Compositing Pipeline Dev Tool</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#0a0a0b;color:#c8c8c8;overflow:hidden;font-family:'JetBrains Mono','SF Mono','Fira Code','Cascadia Code',monospace;font-size:11px}
+::-webkit-scrollbar{width:4px;height:4px}
+::-webkit-scrollbar-track{background:#111}
+::-webkit-scrollbar-thumb{background:#333;border-radius:2px}
+::-webkit-scrollbar-thumb:hover{background:#555}
+input[type=range]{-webkit-appearance:none;background:transparent;width:100%}
+input[type=range]::-webkit-slider-track{height:3px;background:#222;border-radius:2px}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:10px;height:10px;background:#ff75a3;border-radius:50%;margin-top:-3.5px;cursor:pointer}
+input[type=range]::-webkit-slider-thumb:hover{background:#ff9abf}
+input[type=file]{display:none}
+button{font-family:inherit;font-size:inherit;cursor:pointer;border:none;outline:none}
+select{font-family:inherit;font-size:10px;background:#1a1a1c;color:#aaa;border:1px solid #2a2a2c;padding:2px 4px;border-radius:3px}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const {useState,useRef,useEffect,useCallback}=React;
+const ACCENT='#ff75a3';
+const ACCENT2='#00e5ff';
+const BG_DARK='#0a0a0b';
+const BG_PANEL='#111113';
+const BG_INPUT='#1a1a1c';
+const BORDER='#222224';
+const TEXT='#c8c8c8';
+const TEXT_DIM='#666';
+const PASS='#4ade80';
+const WARN='#fbbf24';
+const FAIL='#ef4444';
+
+/* ─── Shared Components ─── */
+const Btn=({children,onClick,accent,disabled,small,style:s})=>(
+  <button onClick={onClick} disabled={disabled} style={{
+    padding:small?'3px 8px':'5px 12px',fontSize:small?10:11,
+    background:accent?ACCENT:BG_INPUT,color:accent?'#000':TEXT,
+    border:`1px solid ${accent?ACCENT:BORDER}`,borderRadius:3,
+    opacity:disabled?0.4:1,letterSpacing:0.5,
+    transition:'all .15s',...(s||{}),
+  }}>{children}</button>
+);
+const Toggle=({label,value,onChange})=>(
+  <label style={{display:'flex',alignItems:'center',gap:6,cursor:'pointer',userSelect:'none'}}>
+    <div onClick={()=>onChange(!value)} style={{
+      width:28,height:14,borderRadius:7,background:value?ACCENT:'#333',
+      position:'relative',transition:'background .2s',flexShrink:0,
+    }}>
+      <div style={{
+        width:10,height:10,borderRadius:5,background:'#fff',
+        position:'absolute',top:2,left:value?16:2,transition:'left .2s',
+      }}/>
+    </div>
+    <span style={{color:value?TEXT:TEXT_DIM,fontSize:10}}>{label}</span>
+  </label>
+);
+const Slider=({label,value,onChange,min=0,max=1,step=0.01,unit=''})=>(
+  <div style={{marginBottom:6}}>
+    <div style={{display:'flex',justifyContent:'space-between',marginBottom:2}}>
+      <span style={{color:TEXT_DIM,fontSize:9}}>{label}</span>
+      <span style={{color:ACCENT,fontSize:9}}>{typeof value==='number'?value.toFixed(step<0.1?2:0):value}{unit}</span>
+    </div>
+    <input type="range" min={min} max={max} step={step} value={value}
+      onChange={e=>onChange(parseFloat(e.target.value))}/>
+  </div>
+);
+const Section=({title,children,collapsed,onToggle})=>(
+  <div style={{borderBottom:`1px solid ${BORDER}`,padding:'8px 12px'}}>
+    <div onClick={onToggle} style={{
+      display:'flex',justifyContent:'space-between',alignItems:'center',
+      cursor:onToggle?'pointer':'default',marginBottom:collapsed?0:8,
+    }}>
+      <span style={{fontSize:10,fontWeight:600,letterSpacing:1,color:TEXT,textTransform:'uppercase'}}>{title}</span>
+      {onToggle&&<span style={{color:TEXT_DIM,fontSize:9}}>{collapsed?'▸':'▾'}</span>}
+    </div>
+    {!collapsed&&children}
+  </div>
+);
+
+const STEPS=[
+  {key:'00_fg',label:'FG Original'},
+  {key:'01_bg',label:'BG Original'},
+  {key:'02_alpha',label:'Alpha'},
+  {key:'02_skin_mask',label:'Skin Mask'},
+  {key:'03_l1_tone',label:'L1 Tone Curve'},
+  {key:'04_l2_sat',label:'L2 Saturation'},
+  {key:'05_l3_ambient',label:'L3 Ambient'},
+  {key:'05b_l35_skin',label:'L3.5 Skin'},
+  {key:'06_composite',label:'L4 Composite'},
+  {key:'06b_grain',label:'Grain'},
+  {key:'07_diff_total',label:'Diff ×5'},
+];
+
+/* ─── Main App ─── */
+function App(){
+  const [status,setStatus]=useState({pipeline:false,loaded:false});
+  const [processing,setProcessing]=useState(false);
+  const [log,setLog]=useState('이미지를 업로드하세요');
+  const [preset,setPreset]=useState(null);
+  const [result,setResult]=useState(null);
+  const [qc,setQc]=useState(null);
+  const [viewStep,setViewStep]=useState('06_composite');
+  const [compareMode,setCompareMode]=useState(false);
+  const [compareStep,setCompareStep]=useState('00_fg');
+  const [splitPos,setSplitPos]=useState(0.5);
+  const [uploads,setUploads]=useState({fg:null,bg:null,alpha:null,skin:null});
+  const [zoom,setZoom]=useState(1);
+  const [pan,setPan]=useState({x:0,y:0});
+  const canvasRef=useRef(null);
+  const splitDragging=useRef(false);
+  const panStart=useRef(null);
+
+  // init
+  useEffect(()=>{
+    fetch('/api/status').then(r=>r.json()).then(s=>setStatus({pipeline:s.pipeline_available,loaded:s.images_loaded})).catch(()=>{});
+    fetch('/api/preset').then(r=>r.json()).then(p=>setPreset(p)).catch(()=>setPreset(_defaultPreset()));
+  },[]);
+
+  function _defaultPreset(){return{
+    skin_damping:0.4,
+    tone_curve:{type:'A',bg_influence:0.6,bg_shadow_lift:0.08,bg_highlight_rolloff:0,bg_ev_offset:0.015},
+    saturation:{shadow_scale:0.65,midtone_scale:0.85,highlight_scale:1.0,skin_protection:0.6,bg_influence:0},
+    ambient_adaptation:{sky:{a:-0.012,b:-0.018},ground:{a:0.025,b:0.038},strength_shadow:0.75,strength_midtone:0.25,strength_highlight:0},
+    skin_adapt:{L_target:0.5,L_influence:0.12,C_min:0.06,C_max:0.18,C_clamp_strength:0.5,influence:0.7},
+    light_wrap:{width_px:8,intensity:0.3,edge_blur_px:0.8,screen_ratio:0.65,chroma_damp:0.4,bleed_intensity:0,bleed_radius_px:4},
+    finishing:{grain_enabled:false,grain_strength:0.6,grain_fg_only:true,grain_luminance_only:true,zone_lut_enabled:false,zone_lut_influence:0.8},
+    layers_enabled:{tone_curve:true,saturation:true,ambient:true,skin_adapt:true,light_wrap:true,grain:false,zone_lut:false},
+  };}
+
+  const updatePreset=useCallback((path,value)=>{
+    setPreset(prev=>{
+      const next=JSON.parse(JSON.stringify(prev));
+      const keys=path.split('.');
+      let obj=next;
+      for(let i=0;i<keys.length-1;i++)obj=obj[keys[i]];
+      obj[keys[keys.length-1]]=value;
+      // sync to server
+      fetch('/api/preset',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(next)}).catch(()=>{});
+      return next;
+    });
+  },[]);
+
+  const handleUpload=async()=>{
+    const fgInput=document.getElementById('fg-input');
+    const bgInput=document.getElementById('bg-input');
+    const alphaInput=document.getElementById('alpha-input');
+    if(!fgInput?.files[0]||!bgInput?.files[0]){setLog('FG와 BG를 모두 선택하세요');return;}
+    const fd=new FormData();
+    fd.append('fg',fgInput.files[0]);
+    fd.append('bg',bgInput.files[0]);
+    if(alphaInput?.files[0])fd.append('alpha',alphaInput.files[0]);
+    setLog('업로드 중...');
+    try{
+      const r=await fetch('/api/upload',{method:'POST',body:fd});
+      const d=await r.json();
+      if(d.error){setLog('오류: '+d.error);return;}
+      setUploads({fg:d.fg_preview,bg:d.bg_preview,alpha:d.alpha_preview,skin:d.skin_preview});
+      setStatus(s=>({...s,loaded:true}));
+      setLog(`업로드 완료 (${d.fg_shape[1]}×${d.fg_shape[0]})`);
+    }catch(e){setLog('업로드 실패: '+e.message);}
+  };
+
+  const handleProcess=async()=>{
+    if(!status.loaded){setLog('이미지를 먼저 업로드하세요');return;}
+    setProcessing(true);setLog('처리 중...');
+    try{
+      const r=await fetch('/api/process',{method:'POST'});
+      const d=await r.json();
+      if(d.error)setLog('⚠️ '+d.error+' (standalone 모드)');
+      else setLog(`완료 [${d.mode}]`);
+      setResult(d);
+      setQc(d.qc);
+      setViewStep('06_composite');
+    }catch(e){setLog('처리 실패: '+e.message);}
+    setProcessing(false);
+  };
+
+  const handleExport=()=>{
+    if(!result?.result)return;
+    const a=document.createElement('a');
+    a.href=result.result;
+    a.download='composite_result.png';
+    a.click();
+  };
+
+  /* canvas drawing */
+  useEffect(()=>{
+    const canvas=canvasRef.current;if(!canvas)return;
+    const ctx=canvas.getContext('2d');
+    const imgA=new window.Image();
+    const imgB=compareMode?new window.Image():null;
+
+    const srcA=result?.intermediates?.[viewStep]||uploads?.[{
+      '00_fg':'fg','01_bg':'bg','02_alpha':'alpha','02_skin_mask':'skin'
+    }[viewStep]]||null;
+    const srcB=compareMode?(result?.intermediates?.[compareStep]||uploads?.[{
+      '00_fg':'fg','01_bg':'bg','02_alpha':'alpha','02_skin_mask':'skin'
+    }[compareStep]]||null):null;
+
+    if(!srcA){ctx.fillStyle='#111';ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.fillStyle='#333';ctx.font='12px monospace';ctx.textAlign='center';
+      ctx.fillText('No image',canvas.width/2,canvas.height/2);return;}
+
+    let loaded=0;const total=compareMode?2:1;
+    const draw=()=>{
+      loaded++;if(loaded<total)return;
+      const w=imgA.naturalWidth,h=imgA.naturalHeight;
+      canvas.width=w;canvas.height=h;
+      if(compareMode&&imgB?.complete){
+        const sp=Math.floor(splitPos*w);
+        ctx.drawImage(imgB,0,0);
+        ctx.save();ctx.beginPath();ctx.rect(sp,0,w-sp,h);ctx.clip();
+        ctx.drawImage(imgA,0,0);ctx.restore();
+        // split line
+        ctx.strokeStyle=ACCENT;ctx.lineWidth=2;
+        ctx.beginPath();ctx.moveTo(sp,0);ctx.lineTo(sp,h);ctx.stroke();
+        // labels
+        ctx.font='bold 11px monospace';ctx.fillStyle='rgba(0,0,0,0.6)';
+        ctx.fillRect(4,h-22,60,18);ctx.fillRect(w-64,h-22,60,18);
+        ctx.fillStyle='#fff';ctx.textAlign='left';ctx.fillText('Before',8,h-8);
+        ctx.textAlign='right';ctx.fillText('After',w-8,h-8);
+      }else{
+        ctx.drawImage(imgA,0,0);
+      }
+    };
+    imgA.onload=draw;imgA.src=srcA;
+    if(compareMode&&srcB){imgB.onload=draw;imgB.src=srcB;}
+  },[result,uploads,viewStep,compareStep,compareMode,splitPos]);
+
+  /* split drag */
+  const onCanvasMouseDown=e=>{
+    if(!compareMode)return;
+    const rect=canvasRef.current.getBoundingClientRect();
+    const x=(e.clientX-rect.left)/rect.width;
+    if(Math.abs(x-splitPos)<0.03){splitDragging.current=true;e.preventDefault();}
+  };
+  const onCanvasMouseMove=e=>{
+    if(!splitDragging.current)return;
+    const rect=canvasRef.current.getBoundingClientRect();
+    setSplitPos(Math.max(0.02,Math.min(0.98,(e.clientX-rect.left)/rect.width)));
+  };
+  const onCanvasMouseUp=()=>{splitDragging.current=false;};
+
+  /* zoom/pan */
+  const onWheel=e=>{e.preventDefault();setZoom(z=>Math.max(0.25,Math.min(4,z+(e.deltaY<0?0.1:-0.1))));};
+  const onPanDown=e=>{if(e.button===1||(e.button===0&&e.altKey)){e.preventDefault();panStart.current={mx:e.clientX,my:e.clientY,...pan};}};
+  const onPanMove=e=>{if(!panStart.current)return;setPan({x:panStart.current.x+(e.clientX-panStart.current.mx),y:panStart.current.y+(e.clientY-panStart.current.my)});};
+  const onPanUp=()=>{panStart.current=null;};
+
+  if(!preset)return React.createElement('div',{style:{padding:20}},'Loading...');
+
+  const layers=preset.layers_enabled||{};
+  const hasResult=!!result?.intermediates;
+  const availableSteps=STEPS.filter(s=>{
+    if(!hasResult)return ['00_fg','01_bg','02_alpha','02_skin_mask'].includes(s.key);
+    return !!result.intermediates[s.key];
+  });
+
+  return(
+    React.createElement('div',{style:{display:'flex',flexDirection:'column',height:'100vh',background:BG_DARK}},
+      /* ─── Top Bar ─── */
+      React.createElement('div',{style:{
+        display:'flex',alignItems:'center',gap:8,padding:'6px 12px',
+        background:BG_PANEL,borderBottom:`1px solid ${BORDER}`,flexShrink:0,
+      }},
+        React.createElement('span',{style:{color:ACCENT,fontWeight:700,fontSize:12,letterSpacing:1,marginRight:8}},'◆ COMP DEV'),
+        React.createElement('span',{style:{
+          fontSize:9,padding:'2px 6px',borderRadius:3,
+          background:status.pipeline?'#0d3320':'#3d1515',color:status.pipeline?PASS:FAIL,
+        }},status.pipeline?'PIPELINE':'STANDALONE'),
+
+        React.createElement('div',{style:{width:1,height:16,background:BORDER,margin:'0 4px'}}),
+
+        // File inputs
+        React.createElement('input',{id:'fg-input',type:'file',accept:'image/*'}),
+        React.createElement(Btn,{onClick:()=>document.getElementById('fg-input').click(),small:true},'FG'),
+        React.createElement('input',{id:'bg-input',type:'file',accept:'image/*'}),
+        React.createElement(Btn,{onClick:()=>document.getElementById('bg-input').click(),small:true},'BG'),
+        React.createElement('input',{id:'alpha-input',type:'file',accept:'image/*'}),
+        React.createElement(Btn,{onClick:()=>document.getElementById('alpha-input').click(),small:true},'Alpha'),
+
+        React.createElement(Btn,{onClick:handleUpload,accent:true,small:true},'업로드'),
+        React.createElement('div',{style:{width:1,height:16,background:BORDER,margin:'0 4px'}}),
+        React.createElement(Btn,{onClick:handleProcess,accent:true,disabled:!status.loaded||processing},processing?'처리 중...':'▶ Process'),
+        React.createElement(Btn,{onClick:handleExport,disabled:!hasResult,small:true},'💾 Export'),
+
+        React.createElement('div',{style:{flex:1}}),
+        React.createElement('span',{style:{color:TEXT_DIM,fontSize:10}},log),
+      ),
+
+      /* ─── Main Area ─── */
+      React.createElement('div',{style:{display:'flex',flex:1,overflow:'hidden'}},
+
+        /* ─── Left Panel: Layer Controls ─── */
+        React.createElement('div',{style:{
+          width:220,background:BG_PANEL,borderRight:`1px solid ${BORDER}`,
+          overflowY:'auto',flexShrink:0,
+        }},
+          React.createElement(Section,{title:'Layers'},
+            Object.entries({
+              tone_curve:'L1 Tone Curve',saturation:'L2 Saturation',
+              ambient:'L3 Ambient',skin_adapt:'L3.5 Skin',
+              light_wrap:'L4 Wrap/Bleed',grain:'Grain',zone_lut:'Zone LUT',
+            }).map(([k,label])=>
+              React.createElement(Toggle,{key:k,label:label,value:!!layers[k],
+                onChange:v=>updatePreset('layers_enabled.'+k,v)})
+            )
+          ),
+          React.createElement(Section,{title:'Global'},
+            React.createElement(Slider,{label:'Skin Damping',value:preset.skin_damping,
+              onChange:v=>updatePreset('skin_damping',v),min:0,max:0.9,step:0.05}),
+          ),
+          layers.tone_curve&&React.createElement(Section,{title:'Tone Curve'},
+            React.createElement(Slider,{label:'BG Influence',value:preset.tone_curve?.bg_influence||0,
+              onChange:v=>updatePreset('tone_curve.bg_influence',v)}),
+            React.createElement(Slider,{label:'Shadow Lift',value:preset.tone_curve?.bg_shadow_lift||0,
+              onChange:v=>updatePreset('tone_curve.bg_shadow_lift',v),max:0.15}),
+            React.createElement(Slider,{label:'Highlight Roll',value:preset.tone_curve?.bg_highlight_rolloff||0,
+              onChange:v=>updatePreset('tone_curve.bg_highlight_rolloff',v),max:0.15}),
+          ),
+          layers.saturation&&React.createElement(Section,{title:'Saturation'},
+            React.createElement(Slider,{label:'Shadow',value:preset.saturation?.shadow_scale||0.65,
+              onChange:v=>updatePreset('saturation.shadow_scale',v),min:0.3,max:1.3}),
+            React.createElement(Slider,{label:'Midtone',value:preset.saturation?.midtone_scale||0.85,
+              onChange:v=>updatePreset('saturation.midtone_scale',v),min:0.3,max:1.3}),
+            React.createElement(Slider,{label:'Highlight',value:preset.saturation?.highlight_scale||1,
+              onChange:v=>updatePreset('saturation.highlight_scale',v),min:0.3,max:1.3}),
+            React.createElement(Slider,{label:'Skin Protection',value:preset.saturation?.skin_protection||0.6,
+              onChange:v=>updatePreset('saturation.skin_protection',v)}),
+          ),
+          layers.ambient&&React.createElement(Section,{title:'Ambient'},
+            React.createElement(Slider,{label:'Sky a',value:preset.ambient_adaptation?.sky?.a||0,
+              onChange:v=>updatePreset('ambient_adaptation.sky.a',v),min:-0.05,max:0.05}),
+            React.createElement(Slider,{label:'Sky b',value:preset.ambient_adaptation?.sky?.b||0,
+              onChange:v=>updatePreset('ambient_adaptation.sky.b',v),min:-0.05,max:0.05}),
+            React.createElement(Slider,{label:'Ground a',value:preset.ambient_adaptation?.ground?.a||0,
+              onChange:v=>updatePreset('ambient_adaptation.ground.a',v),min:-0.05,max:0.05}),
+            React.createElement(Slider,{label:'Ground b',value:preset.ambient_adaptation?.ground?.b||0,
+              onChange:v=>updatePreset('ambient_adaptation.ground.b',v),min:-0.05,max:0.05}),
+            React.createElement(Slider,{label:'Str Shadow',value:preset.ambient_adaptation?.strength_shadow||0.75,
+              onChange:v=>updatePreset('ambient_adaptation.strength_shadow',v)}),
+            React.createElement(Slider,{label:'Str Midtone',value:preset.ambient_adaptation?.strength_midtone||0.25,
+              onChange:v=>updatePreset('ambient_adaptation.strength_midtone',v)}),
+          ),
+          layers.skin_adapt&&React.createElement(Section,{title:'Skin Adapt'},
+            React.createElement(Slider,{label:'L Target',value:preset.skin_adapt?.L_target||0.5,
+              onChange:v=>updatePreset('skin_adapt.L_target',v)}),
+            React.createElement(Slider,{label:'L Influence',value:preset.skin_adapt?.L_influence||0.12,
+              onChange:v=>updatePreset('skin_adapt.L_influence',v),max:0.25}),
+            React.createElement(Slider,{label:'C Clamp Str',value:preset.skin_adapt?.C_clamp_strength||0.5,
+              onChange:v=>updatePreset('skin_adapt.C_clamp_strength',v)}),
+            React.createElement(Slider,{label:'Influence',value:preset.skin_adapt?.influence||0.7,
+              onChange:v=>updatePreset('skin_adapt.influence',v)}),
+          ),
+          layers.light_wrap&&React.createElement(Section,{title:'Light Wrap'},
+            React.createElement(Slider,{label:'Intensity',value:preset.light_wrap?.intensity||0.3,
+              onChange:v=>updatePreset('light_wrap.intensity',v),max:0.6}),
+            React.createElement(Slider,{label:'Width',value:preset.light_wrap?.width_px||8,
+              onChange:v=>updatePreset('light_wrap.width_px',Math.round(v)),min:2,max:20,step:1,unit:'px'}),
+            React.createElement(Slider,{label:'Screen Ratio',value:preset.light_wrap?.screen_ratio||0.65,
+              onChange:v=>updatePreset('light_wrap.screen_ratio',v)}),
+            React.createElement(Slider,{label:'Chroma Damp',value:preset.light_wrap?.chroma_damp||0.4,
+              onChange:v=>updatePreset('light_wrap.chroma_damp',v)}),
+            React.createElement(Slider,{label:'Edge Blur',value:preset.light_wrap?.edge_blur_px||0.8,
+              onChange:v=>updatePreset('light_wrap.edge_blur_px',v),max:3,unit:'px'}),
+            React.createElement(Slider,{label:'Bleed Intensity',value:preset.light_wrap?.bleed_intensity||0,
+              onChange:v=>updatePreset('light_wrap.bleed_intensity',v),max:0.5}),
+          ),
+          layers.grain&&React.createElement(Section,{title:'Grain'},
+            React.createElement(Slider,{label:'Strength',value:preset.finishing?.grain_strength||0.6,
+              onChange:v=>updatePreset('finishing.grain_strength',v),max:2}),
+            React.createElement(Toggle,{label:'FG Only',value:!!preset.finishing?.grain_fg_only,
+              onChange:v=>updatePreset('finishing.grain_fg_only',v)}),
+            React.createElement(Toggle,{label:'Luma Only',value:!!preset.finishing?.grain_luminance_only,
+              onChange:v=>updatePreset('finishing.grain_luminance_only',v)}),
+          ),
+        ),
+
+        /* ─── Center: Canvas ─── */
+        React.createElement('div',{style:{flex:1,display:'flex',flexDirection:'column',overflow:'hidden'}},
+          /* Step selector bar */
+          React.createElement('div',{style:{
+            display:'flex',gap:2,padding:'4px 8px',background:'#0d0d0e',
+            borderBottom:`1px solid ${BORDER}`,overflowX:'auto',flexShrink:0,alignItems:'center',
+          }},
+            availableSteps.map(s=>
+              React.createElement('button',{key:s.key,onClick:()=>setViewStep(s.key),style:{
+                padding:'3px 8px',fontSize:9,borderRadius:3,border:'none',
+                background:viewStep===s.key?ACCENT:'transparent',
+                color:viewStep===s.key?'#000':TEXT_DIM,
+                whiteSpace:'nowrap',cursor:'pointer',fontFamily:'inherit',
+              }},s.label)
+            ),
+            React.createElement('div',{style:{flex:1}}),
+            React.createElement('label',{style:{display:'flex',alignItems:'center',gap:4,fontSize:9,color:TEXT_DIM,cursor:'pointer'}},
+              React.createElement('input',{type:'checkbox',checked:compareMode,onChange:e=>setCompareMode(e.target.checked),
+                style:{accentColor:ACCENT}}),
+              'Compare'
+            ),
+            compareMode&&React.createElement('select',{value:compareStep,onChange:e=>setCompareStep(e.target.value)},
+              availableSteps.map(s=>React.createElement('option',{key:s.key,value:s.key},s.label))
+            ),
+          ),
+
+          /* Canvas area */
+          React.createElement('div',{
+            style:{flex:1,overflow:'hidden',position:'relative',background:'#080808',
+              display:'flex',alignItems:'center',justifyContent:'center'},
+            onWheel:onWheel,onMouseDown:e=>{onPanDown(e);onCanvasMouseDown(e);},
+            onMouseMove:e=>{onPanMove(e);onCanvasMouseMove(e);},
+            onMouseUp:e=>{onPanUp();onCanvasMouseUp();},
+            onMouseLeave:onPanUp,
+          },
+            !status.loaded&&!hasResult&&React.createElement('div',{style:{
+              position:'absolute',inset:0,display:'flex',flexDirection:'column',
+              alignItems:'center',justifyContent:'center',gap:12,pointerEvents:'none',
+            }},
+              React.createElement('div',{style:{fontSize:48,color:'#1a1a1a'}},'◇'),
+              React.createElement('div',{style:{fontSize:11,color:'#2a2a2a',letterSpacing:1}},'FG + BG를 업로드하고 Process'),
+            ),
+            React.createElement('div',{style:{
+              transform:`translate(${pan.x}px,${pan.y}px) scale(${zoom})`,
+              transformOrigin:'center center',
+            }},
+              React.createElement('canvas',{ref:canvasRef,
+                style:{display:'block',maxWidth:'80vw',maxHeight:'70vh',
+                  border:`1px solid ${BORDER}`,
+                  cursor:compareMode?'col-resize':'default'},
+              }),
+            ),
+            /* zoom indicator */
+            React.createElement('div',{style:{
+              position:'absolute',bottom:8,right:8,
+              background:'rgba(0,0,0,0.7)',padding:'3px 8px',borderRadius:3,
+              fontSize:9,color:TEXT_DIM,
+            }},`${Math.round(zoom*100)}%`),
+          ),
+        ),
+
+        /* ─── Right Panel: QC + Info ─── */
+        React.createElement('div',{style:{
+          width:180,background:BG_PANEL,borderLeft:`1px solid ${BORDER}`,
+          overflowY:'auto',flexShrink:0,
+        }},
+          React.createElement(Section,{title:'QC'},
+            qc?React.createElement('div',{style:{display:'flex',flexDirection:'column',gap:4}},
+              React.createElement('div',{style:{
+                padding:'4px 8px',borderRadius:3,textAlign:'center',fontWeight:700,fontSize:11,
+                background:qc.passed?'#0d3320':'#3d1515',color:qc.passed?PASS:FAIL,
+              }},qc.passed?'✅ PASS':'❌ FAIL'),
+              _qcRow('Skin ΔE',qc.skin_delta_e?.toFixed(3),'< 5.0',qc.skin_delta_e<5),
+              _qcRow('Hue Drift',qc.skin_hue_drift_deg?.toFixed(2)+'°','< 5.0°',qc.skin_hue_drift_deg<5),
+              _qcRow('Clipping',(qc.clipping_ratio*100)?.toFixed(4)+'%','< 0.1%',qc.clipping_ratio<0.001),
+              qc.alpha_edge_noise!==undefined&&_qcRow('Edge Noise',qc.alpha_edge_noise?.toFixed(4),'< 0.15',qc.alpha_edge_noise<0.15),
+              qc.matte_warning&&React.createElement('div',{style:{color:WARN,fontSize:9,marginTop:4}},'⚠️ Matte quality warning'),
+            ):React.createElement('div',{style:{color:TEXT_DIM,fontSize:10}},'Process 실행 후 표시'),
+          ),
+          React.createElement(Section,{title:'View'},
+            React.createElement('div',{style:{display:'flex',flexDirection:'column',gap:4}},
+              React.createElement('div',{style:{display:'flex',gap:4}},
+                React.createElement(Btn,{onClick:()=>setZoom(z=>Math.min(4,z+0.25)),small:true},'🔍+'),
+                React.createElement(Btn,{onClick:()=>setZoom(z=>Math.max(0.25,z-0.25)),small:true},'🔍-'),
+                React.createElement(Btn,{onClick:()=>{setZoom(1);setPan({x:0,y:0});},small:true},'1:1'),
+              ),
+              React.createElement('div',{style:{fontSize:9,color:TEXT_DIM,marginTop:4}},
+                'Alt+Drag: Pan',React.createElement('br'),
+                'Scroll: Zoom',React.createElement('br'),
+                'Compare: 슬라이더 드래그',
+              ),
+            ),
+          ),
+          React.createElement(Section,{title:'Current Step'},
+            React.createElement('div',{style:{color:ACCENT,fontSize:10,fontWeight:600}},
+              STEPS.find(s=>s.key===viewStep)?.label||viewStep,
+            ),
+          ),
+          result?.mode&&React.createElement(Section,{title:'Info'},
+            React.createElement('div',{style:{fontSize:9,color:TEXT_DIM}},
+              'Mode: ',result.mode,React.createElement('br'),
+              'Steps: ',Object.keys(result.intermediates||{}).length,
+            ),
+          ),
+        ),
+      ),
+    )
+  );
+}
+
+function _qcRow(label,value,limit,ok){
+  return React.createElement('div',{style:{display:'flex',justifyContent:'space-between',fontSize:9}},
+    React.createElement('span',{style:{color:TEXT_DIM}},label),
+    React.createElement('span',{style:{color:ok?PASS:FAIL}},value),
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(App));
+</script>
+</body>
+</html>

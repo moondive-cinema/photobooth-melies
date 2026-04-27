@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+*.egg
+
+# uv / venv
+.venv/
+.python-version
+uv.lock
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project output
+output/
+*.png
+*.jpg
+*.jpeg
+*.tiff
+!data/presets/.gitkeep
+!validation/.gitkeep
+!output/.gitkeep
+
+# Model weights (다운로드 후 로컬 캐시)
+*.pt
+*.pth
+*.safetensors
+*.onnx
+models/
+
+# Logs
+*.log
+
+# Secrets
+.env
