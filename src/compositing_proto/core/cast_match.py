@@ -41,7 +41,7 @@ class CastMatchPreset:
         strength_highlight: highlight zone 적용 강도. 검증 후 default 확정 필요.
 
     Note:
-        부재 철학: 환경광(ambient)이 shadow 영역에서 가장 큰 contribution,
+        부스 철학: 환경광(ambient)이 shadow 영역에서 가장 큰 contribution,
         highlight는 키 라이트(direct) 지배 → strength_highlight=0이 합리.
         physical lighting이 90% 처리, cast_match는 10% 잔여 보정.
     """
