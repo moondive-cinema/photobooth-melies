@@ -23,14 +23,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-# 매팅 모듈은 프로젝트 루트의 matting/ 패키지 (compositing_proto wheel에 미포함).
-# uv 설치 경로에 없으므로 프로젝트 루트를 sys.path에 추가.
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
-if str(_PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PROJECT_ROOT))
-
-from matting.birefnet_matting import BiRefNetMatter  # noqa: E402
-
+from compositing_proto.matting.birefnet_matting import BiRefNetMatter
 from compositing_proto.core.cast_match import CastMatchPreset, apply_cast_match
 from compositing_proto.core.color_analysis import (
     BgColorAnalysis,
