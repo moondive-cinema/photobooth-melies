@@ -15,7 +15,7 @@ dependencies = [
     "numpy>=1.26,<3",
     "opencv-python-headless>=4.9",
     "scipy>=1.12",
-    "Pillow>=10.0",
+    "pillow>=10.0",
 ]
 
 # ── Optional 의존성 그룹 ────────────────────────────────────────────────────
@@ -64,9 +64,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/compositing_proto"]
 
-# ── uv 설정 ──────────────────────────────────────────────────────────────────
-[tool.uv]
-dev-dependencies = [
+# ── dev/test 의존성 그룹 ─────────────────────────────────────────────────────
+[dependency-groups]
+dev = [
     "photo-booth-melies[dev,test]",
 ]
 

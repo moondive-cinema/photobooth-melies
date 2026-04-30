@@ -44,3 +44,11 @@ models/
 
 # Secrets
 .env
+
+# Archive
+_archive/
+
+# Temp files
+data/bg_candidates/
+data/fg_samples/
+data/test_outputs/
