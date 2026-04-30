@@ -100,7 +100,6 @@ def apply_tone_match(
     )
 
     src = _enforce_strict_monotonic(src)
-    dst = _enforce_strict_monotonic(dst)
 
     spline = PchipInterpolator(src, dst, extrapolate=True)
 
@@ -123,9 +122,8 @@ def apply_tone_match(
 def _enforce_strict_monotonic(arr: np.ndarray, eps: float = _MONOTONIC_EPS) -> np.ndarray:
     """비감소 → strictly increasing 변환.
 
-    PCHIP API 요구사항. 단색 BG / 단색 FG에서 anchor가 같거나 역전될 수 있어
-    필요. dst도 같은 처리를 하는 것은 "monotonic input → monotonic output"
-    의미 보존을 위함.
+    PCHIP API 요구사항 (x값 strictly increasing). 단색 FG에서 anchor가 같거나
+    역전될 수 있어 필요.
     """
     out = arr.copy()
     for i in range(1, len(out)):
