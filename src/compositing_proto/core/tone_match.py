@@ -1,38 +1,30 @@
-"""tone_match.py — Oklab L 채널 5-point PCHIP tone matching.
+"""tone_match.py — Single mid anchor exposure matching.
 
-FG의 Oklab L 채널을 BG anchor (5-point percentile)에 매핑.
-a, b 채널은 보존 (hue 보존).
+FG의 Oklab L 채널을 BG의 mid (median) 위치로 시프트. 인물 dynamic range
+및 contrast 곡률 자체는 보존. Reinhard 2002 (Photographic Tone Reproduction)
+의 Zone System 기반 mid-gray key 사상 차용.
 
 설계 원칙
 ---------
-- Pure function. 호출자가 캐싱 자유 (preset baking, cache, recompute).
+- Pure function. 호출자가 캐싱 자유.
 - 비파괴: 입력 배열 변경 안 함, 새 배열 반환.
 - L만 변경. a, b 채널은 bit-exact 보존 (hue 보존).
-- 5-point PCHIP monotonic spline — Resolve/Nuke/Photoshop curves 표준 매칭.
+- 단일 mid shift — 인물 dynamic range / contrast 100% 보존.
 
 설계 결정
 ---------
-- 3-point fallback 없음 (phase1_summary §2.3 격상 결정).
+- 5-point PCHIP full curve match 폐기 — 합성 단계는 노출 정합만 담당.
+  컨트라스트/scene key 적응은 후행 단계 (BG scene key 분류 + Look 모드)로 분리.
 - skin_damping 없음 (Phase 2 후속 결정).
-- a, b 변경 없음 (cast_match 책임, 본 모듈 hue 보존).
+- a, b 변경 없음 (cast_match 책임).
 - atmospheric perspective 없음 (v1.6 스코프 외).
 """
 
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.interpolate import PchipInterpolator
 
 from .color_analysis import BgColorAnalysis, FgColorAnalysis
-
-
-# ---------------------------------------------------------------------------
-# Internal constants
-# ---------------------------------------------------------------------------
-
-# Strict monotonic 보장용 epsilon. PCHIP은 src가 strictly increasing 요구.
-# 1e-6은 Oklab L의 인지 가능 차이 임계 (~0.001) 대비 충분히 작음.
-_MONOTONIC_EPS = 1e-6
 
 
 # ---------------------------------------------------------------------------
@@ -45,8 +37,8 @@ class ToneMatchPreset:
     """tone_match 프리셋.
 
     Attributes:
-        match_strength: 0.0 = identity (skip), 1.0 = 완전 매칭.
-            검증 후 default 확정 필요 (1.0 vs 0.7~0.85).
+        match_strength: 0.0 = identity (skip), 1.0 = 완전 mid 정합.
+            검증 후 default 확정 필요.
     """
 
     match_strength: float = 1.0  # TODO: 검증 후 default 확정 (예상값)
@@ -63,12 +55,15 @@ def apply_tone_match(
     bg_analysis: BgColorAnalysis,
     preset: ToneMatchPreset,
 ) -> np.ndarray:
-    """FG의 Oklab L 채널을 BG anchor에 PCHIP spline으로 매핑.
+    """FG의 Oklab L 채널을 BG mid 위치로 단일 shift.
+
+    인물 dynamic range는 절대 보존 (clipping 발생 영역만 손실).
+    Reinhard 2002 mid-gray key 사상.
 
     Args:
-        fg_oklab: shape (H, W, 3), Oklab. L=[0,1], a/b 일반적으로 [-0.4, 0.4].
-        fg_analysis: FG 5-point L percentile.
-        bg_analysis: BG 5-point L percentile (cast/chroma 필드는 미사용).
+        fg_oklab: shape (H, W, 3), Oklab.
+        fg_analysis: FG percentile (L_mid 사용).
+        bg_analysis: BG percentile (L_mid 사용. 다른 5-point 필드는 미사용).
         preset: ToneMatchPreset.
 
     Returns:
@@ -77,56 +72,19 @@ def apply_tone_match(
     if preset.match_strength <= 0.0:
         return fg_oklab.copy()
 
-    src = np.array(
-        [
-            fg_analysis.L_black,
-            fg_analysis.L_shadow,
-            fg_analysis.L_mid,
-            fg_analysis.L_highlight,
-            fg_analysis.L_white,
-        ],
-        dtype=np.float64,
-    )
+    # BG key (Reinhard mid-gray anchor): L_mid (= p50, median) 사용.
+    # 원시 표준은 log-average지만 Oklab L (perceptual scale) + LDR sRGB
+    # 환경에서 median이 outlier (e.g. 실내 창밖 1.0 clipping)에 더 robust.
+    # 후행 단계에서 robust statistics 비교 후 재선정 가능.
+    bg_key = bg_analysis.L_mid
 
-    dst = np.array(
-        [
-            bg_analysis.L_black,
-            bg_analysis.L_shadow,
-            bg_analysis.L_mid,
-            bg_analysis.L_highlight,
-            bg_analysis.L_white,
-        ],
-        dtype=np.float64,
-    )
-
-    src = _enforce_strict_monotonic(src)
-
-    spline = PchipInterpolator(src, dst, extrapolate=True)
+    # FG mid를 BG key에 정합. 단일 shift → dynamic range 절대 보존.
+    mid_shift = bg_key - fg_analysis.L_mid
 
     L = fg_oklab[..., 0]
-    L_mapped = spline(L)
-    L_out = L * (1.0 - preset.match_strength) + L_mapped * preset.match_strength
-
+    L_out = L + mid_shift * preset.match_strength
     L_out = np.clip(L_out, 0.0, 1.0)
 
     result = fg_oklab.copy()
     result[..., 0] = L_out.astype(fg_oklab.dtype)
     return result
-
-
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
-
-
-def _enforce_strict_monotonic(arr: np.ndarray, eps: float = _MONOTONIC_EPS) -> np.ndarray:
-    """비감소 → strictly increasing 변환.
-
-    PCHIP API 요구사항 (x값 strictly increasing). 단색 FG에서 anchor가 같거나
-    역전될 수 있어 필요.
-    """
-    out = arr.copy()
-    for i in range(1, len(out)):
-        if out[i] <= out[i - 1]:
-            out[i] = out[i - 1] + eps
-    return out

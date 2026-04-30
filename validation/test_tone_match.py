@@ -1,6 +1,6 @@
 """Sanity tests for tone_match.
 
-합성 Oklab 배열로 PCHIP tone matching 동작 검증.
+합성 Oklab 배열로 단일 mid shift tone matching 동작 검증.
 """
 
 import numpy as np
@@ -44,7 +44,7 @@ def _make_oklab(L_values: np.ndarray, a: float = 0.05, b: float = -0.03) -> np.n
 
 
 # ---------------------------------------------------------------------------
-# Tests
+# Identity / signature 보존 테스트
 # ---------------------------------------------------------------------------
 
 
@@ -56,55 +56,10 @@ def test_identity_strength_zero():
 
 
 def test_identity_same_anchors():
-    """FG/BG anchor 동일 → 출력 L ≈ 입력 L (tol < 1e-6)."""
+    """FG mid == BG mid → 출력 L ≈ 입력 L (tol < 1e-6)."""
     fg_oklab = _make_oklab(np.linspace(0.0, 1.0, 16, dtype=np.float32)[None, :].repeat(16, axis=0))
-    same = _bg(black=0.0, shadow=0.25, mid=0.5, highlight=0.75, white=1.0)
-    out = apply_tone_match(fg_oklab, _fg(), same, ToneMatchPreset(match_strength=1.0))
+    out = apply_tone_match(fg_oklab, _fg(mid=0.5), _bg(mid=0.5), ToneMatchPreset(match_strength=1.0))
     assert np.max(np.abs(out[..., 0] - fg_oklab[..., 0])) < 1e-6
-
-
-def test_proportional_mapping():
-    """선형 anchor → 양 끝과 중간 매핑 정확."""
-    L = np.array([[0.0, 0.5, 1.0]], dtype=np.float32)
-    fg_oklab = _make_oklab(L)
-    out = apply_tone_match(
-        fg_oklab,
-        _fg(black=0.0, shadow=0.25, mid=0.5, highlight=0.75, white=1.0),
-        _bg(black=0.1, shadow=0.3, mid=0.5, highlight=0.7, white=0.9),
-        ToneMatchPreset(match_strength=1.0),
-    )
-    out_L = out[0, :, 0]
-    assert abs(out_L[0] - 0.1) < 1e-5
-    assert abs(out_L[1] - 0.5) < 1e-5
-    assert abs(out_L[2] - 0.9) < 1e-5
-
-
-def test_strength_interpolation():
-    """match_strength=0.5 → 출력은 (입력, 완전 매핑) 사이 선형 보간."""
-    fg_oklab = _make_oklab(np.linspace(0.0, 1.0, 16, dtype=np.float32)[None, :].repeat(16, axis=0))
-    fg_a, bg_a = _fg(), _bg(black=0.1, shadow=0.3, mid=0.5, highlight=0.7, white=0.9)
-
-    full = apply_tone_match(fg_oklab, fg_a, bg_a, ToneMatchPreset(match_strength=1.0))
-    half = apply_tone_match(fg_oklab, fg_a, bg_a, ToneMatchPreset(match_strength=0.5))
-
-    expected_L = 0.5 * fg_oklab[..., 0] + 0.5 * full[..., 0]
-    expected_L = np.clip(expected_L, 0.0, 1.0)
-    assert np.max(np.abs(half[..., 0] - expected_L)) < 1e-5
-
-
-def test_monotonic_output():
-    """단조 증가 입력 → 단조 비감소 출력."""
-    L = np.linspace(0.0, 1.0, 256, dtype=np.float32)[None, :]
-    fg_oklab = _make_oklab(L)
-    out = apply_tone_match(
-        fg_oklab,
-        _fg(black=0.0, shadow=0.2, mid=0.4, highlight=0.6, white=1.0),
-        _bg(black=0.05, shadow=0.4, mid=0.6, highlight=0.8, white=0.95),
-        ToneMatchPreset(match_strength=1.0),
-    )
-    out_L = out[0, :, 0]
-    diffs = np.diff(out_L)
-    assert (diffs >= -1e-6).all(), f"Non-monotonic output, min diff {diffs.min()}"
 
 
 def test_a_b_channel_preserved():
@@ -114,30 +69,6 @@ def test_a_b_channel_preserved():
     out = apply_tone_match(fg_oklab, _fg(), _bg(), ToneMatchPreset(match_strength=1.0))
     assert np.array_equal(out[..., 1], fg_oklab[..., 1])
     assert np.array_equal(out[..., 2], fg_oklab[..., 2])
-
-
-def test_degenerate_anchors():
-    """FG anchor 모두 동일 → epsilon 처리로 PCHIP 에러 안 남, 정상 동작."""
-    fg_oklab = _make_oklab(np.full((4, 4), 0.5, dtype=np.float32))
-    fg_a = _fg(black=0.5, shadow=0.5, mid=0.5, highlight=0.5, white=0.5)
-    out = apply_tone_match(fg_oklab, fg_a, _bg(), ToneMatchPreset(match_strength=1.0))
-
-    assert not np.isnan(out).any()
-    assert ((out[..., 0] >= 0.0) & (out[..., 0] <= 1.0)).all()
-
-
-def test_extrapolation_clip():
-    """입력 L에 -0.05, 1.05 outlier → 출력 [0, 1] 범위."""
-    L = np.array([[-0.05, 0.5, 1.05]], dtype=np.float32)
-    fg_oklab = _make_oklab(L)
-    out = apply_tone_match(
-        fg_oklab,
-        _fg(black=0.0, shadow=0.25, mid=0.5, highlight=0.75, white=1.0),
-        _bg(black=0.1, shadow=0.3, mid=0.5, highlight=0.7, white=0.9),
-        ToneMatchPreset(match_strength=1.0),
-    )
-    out_L = out[0, :, 0]
-    assert (out_L >= 0.0).all() and (out_L <= 1.0).all()
 
 
 def test_returns_new_array():
@@ -158,28 +89,87 @@ def test_dtype_shape_preserved():
     assert out.dtype == fg_oklab.dtype
 
 
-def test_partial_flat_bg_anchors():
-    """dst가 partial flat (p20 = p50)일 때 출력에 hard transition 없음.
+# ---------------------------------------------------------------------------
+# Mid shift 동작 테스트
+# ---------------------------------------------------------------------------
 
-    근거: PCHIP은 dst plateau를 derivative=0으로 자연 처리.
-    Fix 1 (dst _enforce_strict_monotonic 제거)에 대한 회귀 테스트.
-    """
-    fg_a = _fg(black=0.0, shadow=0.25, mid=0.5, highlight=0.75, white=1.0)
-    # BG: shadow == mid (midtone-heavy BG)
-    bg_a = _bg(black=0.1, shadow=0.4, mid=0.4, highlight=0.7, white=0.95)
 
-    # FG의 shadow→mid 연속 입력 (L: 0.25 → 0.5, 256 steps)
-    L = np.linspace(0.25, 0.5, 256, dtype=np.float32)[None, :]
+def test_proportional_shift():
+    """FG mid 0.4, BG mid 0.7, strength 1.0 → 모든 픽셀 L에 +0.3."""
+    L = np.linspace(0.0, 0.6, 16, dtype=np.float32)[None, :].repeat(16, axis=0)
     fg_oklab = _make_oklab(L)
-
-    out = apply_tone_match(fg_oklab, fg_a, bg_a, ToneMatchPreset(match_strength=1.0))
-    out_L = out[0, :, 0]
-
-    # dst를 _enforce_strict_monotonic 처리하면 [0.4, 0.4+eps] 구간에서 단일 step
-    # diff > 0.1의 hard transition 발생. threshold 0.05는 정상 인접 diff(~3e-3)
-    # 대비 ~16배 safety margin.
-    diffs = np.abs(np.diff(out_L))
-    assert diffs.max() < 0.05, (
-        f"Hard transition detected: max diff {diffs.max():.4f}. "
-        f"Likely dst plateau handling regressed."
+    out = apply_tone_match(
+        fg_oklab,
+        _fg(mid=0.4),
+        _bg(mid=0.7),
+        ToneMatchPreset(match_strength=1.0),
     )
+    expected = L + 0.3
+    assert np.max(np.abs(out[..., 0] - expected)) < 1e-5
+
+
+def test_strength_interpolation():
+    """match_strength=0.5 → shift의 절반 적용."""
+    L = np.linspace(0.0, 0.6, 16, dtype=np.float32)[None, :].repeat(16, axis=0)
+    fg_oklab = _make_oklab(L)
+    fg_a, bg_a = _fg(mid=0.3), _bg(mid=0.5)  # full shift = +0.2
+
+    full = apply_tone_match(fg_oklab, fg_a, bg_a, ToneMatchPreset(match_strength=1.0))
+    half = apply_tone_match(fg_oklab, fg_a, bg_a, ToneMatchPreset(match_strength=0.5))
+
+    expected_L = 0.5 * fg_oklab[..., 0] + 0.5 * full[..., 0]
+    assert np.max(np.abs(half[..., 0] - expected_L)) < 1e-5
+
+
+def test_high_key_bg_lifts_fg():
+    """BG mid > FG mid → 출력 L mean > 입력 L mean."""
+    L = np.linspace(0.1, 0.6, 64, dtype=np.float32)[None, :].repeat(16, axis=0)
+    fg_oklab = _make_oklab(L)
+    out = apply_tone_match(
+        fg_oklab,
+        _fg(mid=0.35),
+        _bg(mid=0.65),  # high-key
+        ToneMatchPreset(match_strength=1.0),
+    )
+    assert out[..., 0].mean() > L.mean()
+
+
+def test_low_key_bg_lowers_fg():
+    """BG mid < FG mid → 출력 L mean < 입력 L mean."""
+    L = np.linspace(0.4, 0.9, 64, dtype=np.float32)[None, :].repeat(16, axis=0)
+    fg_oklab = _make_oklab(L)
+    out = apply_tone_match(
+        fg_oklab,
+        _fg(mid=0.65),
+        _bg(mid=0.35),  # low-key
+        ToneMatchPreset(match_strength=1.0),
+    )
+    assert out[..., 0].mean() < L.mean()
+
+
+def test_dynamic_range_preserved():
+    """clip 미발생 시 출력 (p99 - p1) == 입력 (p99 - p1)."""
+    L = np.linspace(0.2, 0.7, 256, dtype=np.float32)[None, :].repeat(16, axis=0)
+    fg_oklab = _make_oklab(L)
+    out = apply_tone_match(
+        fg_oklab,
+        _fg(mid=0.45),
+        _bg(mid=0.5),  # tiny shift, no clipping
+        ToneMatchPreset(match_strength=1.0),
+    )
+    in_range = np.percentile(L, 99) - np.percentile(L, 1)
+    out_range = np.percentile(out[..., 0], 99) - np.percentile(out[..., 0], 1)
+    assert abs(out_range - in_range) < 1e-5
+
+
+def test_clip_at_extremes():
+    """입력 L=0.95 + shift +0.2 → 출력 L=1.0 (clip)."""
+    L = np.array([[0.95]], dtype=np.float32)
+    fg_oklab = _make_oklab(L)
+    out = apply_tone_match(
+        fg_oklab,
+        _fg(mid=0.4),
+        _bg(mid=0.6),  # shift = +0.2 → 0.95 + 0.2 = 1.15 → clip to 1.0
+        ToneMatchPreset(match_strength=1.0),
+    )
+    assert abs(out[0, 0, 0] - 1.0) < 1e-6
