@@ -55,6 +55,8 @@ class BgColorAnalysis:
     cast_match.preset.a/b의 자동 입력, tone_match의 target anchor.
     """
 
+    # ─── Phase 1: 기존 필드 ──────────────────────────────────────────────────
+
     # Cast (Oklab a, b 단위. 시각적 의미: a=마젠타-그린, b=옐로우-블루)
     cast_a: float
     cast_b: float
@@ -71,6 +73,18 @@ class BgColorAnalysis:
     # 단색 BG ≈ 0, 다양한 색조 BG는 큼.
     # dominant cue 신뢰도 + 단색 BG 검출 보조로 사용.
     chroma_variance: float
+
+    # ─── Phase 1.5 신규 (260430): 측정만, Phase 2 미사용 ────────────────────
+
+    # Sub-cast (Ultimatte ambient/direct insight, Phase 2 cast_match 미사용)
+    # 4-cue 합치기 전 두 sub-cast를 분리 노출. 향후 split-toning 활용.
+    ambient_cast_a: float       # gray_world + dominant 가중평균
+    ambient_cast_b: float
+    ambient_confidence: float   # (gw.w + dom.w) / 1.5, clamped 0~1
+
+    direct_cast_a: float        # bright_neutral cue 직접값
+    direct_cast_b: float        # bright cue weight < _DIRECT_MIN_WEIGHT 시 NaN
+    direct_confidence: float    # bright cue weight 자체
 
 
 @dataclass(frozen=True)
@@ -127,6 +141,14 @@ _DOMINANT_FRACTION_REF = 0.05
 # 인지 가능 cast 차이 임계.
 _CAST_AGREEMENT_REF = 0.03
 
+# Direct cast 활성 임계 — bright_neutral cue weight가 이 값 이하면
+# direct sub-cast unavailable (NaN). 0.1은 5% 면적 위 highlight의 약한 cast 정도.
+# 너무 낮으면 noise 잡음, 너무 높으면 mid-bright BG에서 direct 못 잡음.
+_DIRECT_MIN_WEIGHT = 0.1
+
+# Ambient confidence 정규화 — gw fixed 0.5 + dom max 1.0 = max 1.5
+_MAX_AMBIENT_WEIGHT = 1.5
+
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -148,7 +170,9 @@ def analyze_bg(bg_srgb: np.ndarray) -> BgColorAnalysis:
     b = bg_oklab[..., 2]
 
     pcts = np.percentile(L, _TONE_PERCENTILES)
-    cast_a, cast_b, cast_conf, chroma_var = _estimate_wb_cast(L, a, b)
+    cast_a, cast_b, cast_conf, chroma_var, ambient, direct = _estimate_wb_cast(L, a, b)
+    ambient_a, ambient_b, ambient_conf = ambient
+    direct_a, direct_b, direct_conf = direct
 
     return BgColorAnalysis(
         cast_a=cast_a,
@@ -160,6 +184,13 @@ def analyze_bg(bg_srgb: np.ndarray) -> BgColorAnalysis:
         L_highlight=float(pcts[3]),
         L_white=float(pcts[4]),
         chroma_variance=chroma_var,
+        # Phase 1.5
+        ambient_cast_a=ambient_a,
+        ambient_cast_b=ambient_b,
+        ambient_confidence=ambient_conf,
+        direct_cast_a=direct_a,
+        direct_cast_b=direct_b,
+        direct_confidence=direct_conf,
     )
 
 
@@ -204,36 +235,51 @@ def _estimate_wb_cast(
     L: np.ndarray,
     a: np.ndarray,
     b: np.ndarray,
-) -> tuple[float, float, float, float]:
-    """Multi-cue WB 추정.
+) -> tuple[
+    float,                        # cast_a
+    float,                        # cast_b
+    float,                        # confidence
+    float,                        # chroma_variance
+    tuple[float, float, float],   # ambient (a, b, confidence)
+    tuple[float, float, float],   # direct (a, b, confidence)
+]:
+    """Multi-cue WB 추정 + Phase 1.5 ambient/direct sub-cast 분리.
 
     Cheng 2015 features 기반: average / brightest / dominant chromaticity.
     (Cheng의 dominant + mode는 Oklab a,b 평면 dominant 1개로 통합 — Oklab은
     이미 luminance와 분리되어 있어 두 개 따로 둘 이유 없음.)
 
+    Phase 1.5 (260430): cue 산출 직후 ambient/direct sub-cast도 계산.
+    측정만 — 단일 cast (cast_a, cast_b)는 기존대로 가중평균.
+
     Returns:
-        (cast_a, cast_b, confidence, chroma_variance).
+        (cast_a, cast_b, confidence, chroma_variance, ambient, direct).
     """
     # Cue 1: Gray-world
-    gw_a, gw_b, gw_w = _cue_gray_world(a, b)
+    gw = _cue_gray_world(a, b)
 
     # Cue 2: Bright-neutral
-    bn_a, bn_b, bn_w = _cue_bright_neutral(L, a, b)
+    bn = _cue_bright_neutral(L, a, b)
 
     # Cue 3: Dominant chromaticity (Oklab a,b 평면 mode)
     dom_a, dom_b, dom_w, chroma_var = _cue_dominant(a, b)
+    dom = (dom_a, dom_b, dom_w)
 
-    # 가중평균 결합
+    gw_a, gw_b, gw_w = gw
+    bn_a, bn_b, bn_w = bn
+
+    # 가중평균 결합 (단일 cast)
     total_w = gw_w + bn_w + dom_w
     cast_a = (gw_a * gw_w + bn_a * bn_w + dom_a * dom_w) / total_w
     cast_b = (gw_b * gw_w + bn_b * bn_w + dom_b * dom_w) / total_w
 
     # Confidence: 활성 cue 간 일치도
-    confidence = _cue_agreement(
-        [(gw_a, gw_b, gw_w), (bn_a, bn_b, bn_w), (dom_a, dom_b, dom_w)]
-    )
+    confidence = _cue_agreement([gw, bn, dom])
 
-    return float(cast_a), float(cast_b), confidence, chroma_var
+    # Phase 1.5: ambient/direct 분리
+    ambient, direct = _compute_sub_casts(gw, bn, dom)
+
+    return float(cast_a), float(cast_b), confidence, chroma_var, ambient, direct
 
 
 def _cue_gray_world(a: np.ndarray, b: np.ndarray) -> tuple[float, float, float]:
@@ -344,3 +390,56 @@ def _cue_agreement(cues: list[tuple[float, float, float]]) -> float:
     # 거리 0이면 confidence 1, _CAST_AGREEMENT_REF 이상이면 0
     confidence = max(0.0, 1.0 - avg_dist / _CAST_AGREEMENT_REF)
     return float(confidence)
+
+
+def _compute_sub_casts(
+    gw: tuple[float, float, float],
+    bn: tuple[float, float, float],
+    dom: tuple[float, float, float],
+) -> tuple[
+    tuple[float, float, float],  # ambient (a, b, confidence)
+    tuple[float, float, float],  # direct (a, b, confidence)
+]:
+    """4-cue를 ambient (gw + dom)와 direct (bn) 두 sub-cast로 분리.
+
+    Ultimatte 12 Ambient/Direct Light 분리 통찰의 사전 측정.
+
+    물리적 의미:
+    - 흰 표면 cast (bright_neutral) = 환경광 직접 측정
+      (white card / color checker 워크플로우와 같은 원리)
+    - 장면 평균 + 색상 peak (gray_world + dominant) = 확산 환경광 평균
+    - 두 값이 다르면 mixed lighting (sunset의 sky vs sun)
+
+    cast_match는 단일 cast (cast_a, cast_b) 사용 유지. 본 sub-cast는
+    측정만, 향후 v1.7+ split-toning 또는 zone-별 cast 도입 시 활용.
+
+    Args:
+        gw: gray_world cue (a, b, weight). weight는 fixed _GRAY_WORLD_WEIGHT.
+        bn: bright_neutral cue (a, b, weight). weight 0~1.
+        dom: dominant cue (a, b, weight). weight 0~1.
+
+    Returns:
+        (ambient, direct), each as (a, b, confidence).
+        direct는 bn weight 미달 시 (NaN, NaN, weight) 형태.
+    """
+    gw_a, gw_b, gw_w = gw
+    bn_a, bn_b, bn_w = bn
+    dom_a, dom_b, dom_w = dom
+
+    # Ambient = gw + dom 가중평균
+    ambient_w_sum = gw_w + dom_w
+    if ambient_w_sum > 1e-6:
+        ambient_a = (gw_a * gw_w + dom_a * dom_w) / ambient_w_sum
+        ambient_b = (gw_b * gw_w + dom_b * dom_w) / ambient_w_sum
+    else:
+        ambient_a = ambient_b = 0.0
+    ambient_conf = float(np.clip(ambient_w_sum / _MAX_AMBIENT_WEIGHT, 0.0, 1.0))
+
+    # Direct = bn 직접값. weight 미달 시 NaN.
+    if bn_w >= _DIRECT_MIN_WEIGHT:
+        direct_a, direct_b = float(bn_a), float(bn_b)
+    else:
+        direct_a = direct_b = float("nan")
+    direct_conf = float(bn_w)
+
+    return (ambient_a, ambient_b, ambient_conf), (direct_a, direct_b, direct_conf)

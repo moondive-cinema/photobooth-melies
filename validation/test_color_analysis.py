@@ -7,12 +7,59 @@
 import numpy as np
 import pytest
 
+from compositing_proto.core import colorspace
 from compositing_proto.core.color_analysis import (
+    _DIRECT_MIN_WEIGHT,
     BgColorAnalysis,
     FgColorAnalysis,
     analyze_bg,
     analyze_fg,
 )
+
+
+# ---------------------------------------------------------------------------
+# Synthetic BG helpers (Phase 1.5)
+# ---------------------------------------------------------------------------
+
+
+def _synth_uniform_cast_bg(
+    a_target: float, b_target: float, size: int = 512
+) -> np.ndarray:
+    """균일 (a, b) cast의 mid-gray BG. Oklab → sRGB round-trip."""
+    L = np.full((size, size), 0.5, dtype=np.float32)
+    a = np.full((size, size), a_target, dtype=np.float32)
+    b = np.full((size, size), b_target, dtype=np.float32)
+    oklab = np.stack([L, a, b], axis=-1)
+    return colorspace.oklab_to_srgb(oklab)
+
+
+def _synth_sunset_bg(size: int = 512) -> np.ndarray:
+    """Mixed lighting BG: 하단 warm magenta + 상단 일부 흰 highlight (sun).
+
+    Direct (bright_neutral) cue가 활성될 만큼 highlight 면적 확보 (5% 이상).
+    Ambient는 warm/magenta 쪽으로 끌려야 함.
+    """
+    bg = np.zeros((size, size, 3), dtype=np.float32)
+
+    # Lower 2/3: warm magenta scene
+    lower_start = size // 3
+    bg[lower_start:, :, 0] = 0.85   # R
+    bg[lower_start:, :, 1] = 0.45   # G
+    bg[lower_start:, :, 2] = 0.55   # B
+
+    # Upper 1/3: cool sky
+    bg[:lower_start, :, 0] = 0.55
+    bg[:lower_start, :, 1] = 0.62
+    bg[:lower_start, :, 2] = 0.75
+
+    # Sun band — bright near-white area near top (>5% area)
+    sun_h_start = 0
+    sun_h_end = size // 12   # ~8% area
+    sun_w_start = size // 4
+    sun_w_end = 3 * size // 4
+    bg[sun_h_start:sun_h_end, sun_w_start:sun_w_end, :] = 0.97
+
+    return bg
 
 
 # ---------------------------------------------------------------------------
@@ -278,3 +325,65 @@ def test_bg_4cue_strong_uniform_all_agree():
     assert r.cast_b < -0.05
     assert r.cast_confidence > 0.8
     assert r.chroma_variance < 1e-4
+
+
+# ---------------------------------------------------------------------------
+# Phase 1.5 Commit 2: ambient/direct sub-cast (260430)
+# ---------------------------------------------------------------------------
+
+
+def test_ambient_direct_single_illuminant():
+    """균일 D65 BG: ambient ≈ direct ≈ neutral cool. 두 sub-cast 가까움."""
+    srgb = _synth_uniform_cast_bg(a_target=-0.006, b_target=-0.012, size=512)
+    bg = analyze_bg(srgb)
+
+    # Ambient는 cool 방향
+    assert bg.ambient_cast_b < 0
+
+    # Direct가 활성이면: 거리 작아야 함 (single illuminant)
+    if not np.isnan(bg.direct_cast_b):
+        d = ((bg.ambient_cast_a - bg.direct_cast_a) ** 2
+             + (bg.ambient_cast_b - bg.direct_cast_b) ** 2) ** 0.5
+        assert d < 0.02, f"Sub-casts diverge for single illuminant: dist={d:.4f}"
+
+
+def test_ambient_direct_dual_illuminant_diverges():
+    """Sunset BG: ambient (sky/scene avg) vs direct (sun/highlight) 갈라짐."""
+    srgb = _synth_sunset_bg(size=512)
+    bg = analyze_bg(srgb)
+
+    # Direct 활성 (highlight 영역 있음)
+    assert not np.isnan(bg.direct_cast_b), "Sunset should have active direct cast"
+
+    # 두 sub-cast 거리 명확히 큼
+    d = ((bg.ambient_cast_a - bg.direct_cast_a) ** 2
+         + (bg.ambient_cast_b - bg.direct_cast_b) ** 2) ** 0.5
+    assert d > 0.02, f"Sub-casts should diverge for sunset: dist={d:.4f}"
+
+
+def test_direct_unavailable_when_bright_cue_dead():
+    """Near-neutral BG: bright region에 cast 없음 → direct NaN.
+
+    bn cue weight = chroma_of_bright / _BRIGHT_NEUTRAL_CHROMA_REF (0.05).
+    매우 작은 cast (chroma < 0.005)이면 bn weight < _DIRECT_MIN_WEIGHT → NaN.
+    (균일 colored BG는 bn cue 활성 — 균일하면 bright 영역도 같은 chroma 가짐.)
+    """
+    srgb = _synth_uniform_cast_bg(a_target=+0.002, b_target=+0.001, size=512)
+    bg = analyze_bg(srgb)
+
+    assert np.isnan(bg.direct_cast_a)
+    assert np.isnan(bg.direct_cast_b)
+    assert bg.direct_confidence < _DIRECT_MIN_WEIGHT
+
+    # Ambient는 정상 (gw + dom 모두 활성)
+    assert not np.isnan(bg.ambient_cast_a)
+    assert bg.ambient_confidence > 0.3
+
+
+def test_phase1_5_single_cast_unchanged():
+    """Phase 1.5 추가가 기존 단일 cast 변경 없음 (회귀)."""
+    srgb = _synth_uniform_cast_bg(a_target=-0.006, b_target=-0.012, size=512)
+    bg = analyze_bg(srgb)
+
+    assert abs(bg.cast_a - (-0.006)) < 0.005
+    assert abs(bg.cast_b - (-0.012)) < 0.005
