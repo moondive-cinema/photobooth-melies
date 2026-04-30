@@ -1,0 +1,346 @@
+"""Color measurement infrastructure for compositing v1.6.
+
+BG/FG 측정값을 단일 source of truth로 제공한다.
+Stage 1 (Match)의 자동 입력 — tone_match는 percentile, cast_match는 cast 사용.
+
+설계 원칙
+---------
+- Pure function. 호출자가 캐싱 자유 (preset baking, in-memory cache, recompute).
+- 측정과 적용 분리. 이 모듈은 적용에 관여하지 않는다.
+- WB 추정은 4-cue (Cheng 2015 features 기반):
+    1. Average chromaticity   (gray-world)
+    2. Brightest chromaticity (bright-neutral)
+    3. Dominant chromaticity  (Oklab a,b 평면 mode — Cheng의 dominant + mode 통합)
+    + chroma_variance         (cue weight 결정 보조)
+  추후 보강 후보: multimodal 검출, dark-neutral, memory-color (semantic 의존).
+- Tone anchor는 5-point (p1/p20/p50/p80/p99):
+    p1/p99 — 진짜 black/white (outlier 제외한 dynamic range)
+    p20/p80 — shadow/highlight anchor (filmic toe/shoulder 영역,
+              사진 18% gray 측광 표준 근처)
+    p50 — mid anchor
+  3-point 대비 콘트라스트 매칭 가능 (Resolve, Nuke, Photoshop curves 표준).
+
+가정
+----
+- 입력 색공간: sRGB float [0,1]. (color management은 호출자 책임 — v1.6
+  스코프 외, 추후 명시 정리)
+- BG는 alpha 없이 dense.
+- FG는 alpha와 짝.
+
+알려진 한계
+----------
+- Bright-neutral은 percentile 기반 → 5% 미만 면적의 작은 highlight outlier
+  (예: 작은 창문/구름점)는 cue로 못 잡음. 큰 BG (4K)에서는 픽셀 절대 수가
+  많아 영향 적지만, 작은 highlight 의존 BG가 카탈로그에 흔하면 보강 필요
+  (절대 임계 L>0.95 추가 또는 luminance cluster 검출).
+- Dominant은 32×32 histogram bin → 작은 이미지(<512²)에서는 noisy.
+"""
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from . import colorspace
+
+
+# ---------------------------------------------------------------------------
+# Result dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BgColorAnalysis:
+    """배경 측정 결과.
+
+    cast_match.preset.a/b의 자동 입력, tone_match의 target anchor.
+    """
+
+    # Cast (Oklab a, b 단위. 시각적 의미: a=마젠타-그린, b=옐로우-블루)
+    cast_a: float
+    cast_b: float
+    cast_confidence: float  # 0~1, 활성 cue 간 일치도
+
+    # Tone anchor 5-point (Oklab L 단위)
+    L_black: float      # p1  — 진짜 black (outlier 제외)
+    L_shadow: float     # p20 — shadow anchor (filmic toe 영역)
+    L_mid: float        # p50 — mid anchor
+    L_highlight: float  # p80 — highlight anchor (filmic shoulder 영역)
+    L_white: float      # p99 — 진짜 white (outlier 제외)
+
+    # Chroma 분산 (Oklab a, b 분산의 합)
+    # 단색 BG ≈ 0, 다양한 색조 BG는 큼.
+    # dominant cue 신뢰도 + 단색 BG 검출 보조로 사용.
+    chroma_variance: float
+
+
+@dataclass(frozen=True)
+class FgColorAnalysis:
+    """전경(인물) 측정 결과.
+
+    tone_match의 source anchor. BG와 대칭 5-point.
+    """
+
+    L_black: float      # p1
+    L_shadow: float     # p20
+    L_mid: float        # p50
+    L_highlight: float  # p80
+    L_white: float      # p99
+
+
+# ---------------------------------------------------------------------------
+# Internal constants
+# v1.6 first iteration. 검증 후 조정.
+# ---------------------------------------------------------------------------
+
+# FG 분석 시 매팅 잔여 영역 제외. 0.5는 안전한 중간값 — 헤어 엣지 일부 포함되나
+# 측정은 percentile 기반이라 outlier 영향 적음.
+_FG_ALPHA_THRESHOLD = 0.5
+
+# Tone anchor percentile (BG/FG 공통)
+# p1/p99: outlier (센서 노이즈, hot pixel) 제외한 진짜 dynamic range
+# p20/p80: shadow/highlight anchor — 18% gray 측광 표준 근처
+#          (Photoshop quartile 25/75 대안, 양 끝 anchor와 거리 균등)
+# p50: mid
+_TONE_PERCENTILES = (1, 20, 50, 80, 99)
+
+# Cue 1: Gray-world cue의 base weight. Bright/Dominant과 합산.
+_GRAY_WORLD_WEIGHT = 0.5
+
+# Cue 2: Bright neutral — 상위 N% 밝기를 "직접광/흰 표면 후보"로 간주
+_BRIGHT_NEUTRAL_PCTL = 95.0
+# Bright 영역 chroma가 이 값에 도달하면 "명확한 cast"로 간주 (full weight)
+# Oklab chroma 0.05 ≈ 약한 tint 임계 (예: 일몰빛 0.04~0.06)
+_BRIGHT_NEUTRAL_CHROMA_REF = 0.05
+
+# Cue 3: Dominant chromaticity — Oklab (a, b) 2D histogram의 peak
+# 32×32=1024 bins. 4K BG (8M 픽셀)에서 평균 8000/bin → 안정.
+# 작은 이미지(<512²)에서는 noisy (한계 명시됨).
+_DOMINANT_BINS = 32
+# Oklab a, b 표준 범위. 일반 sRGB gamut 통과 후 ±0.3 내에 들어감.
+_OKLAB_AB_HALFRANGE = 0.3
+# Dominant bin이 전체의 이 비율 이상이면 full weight.
+# 32×32=1024 bins에서 uniform 분포 = 0.001/bin.
+# 0.05 ≈ "한 색조에 5% 이상 몰림" → 단색/저분산 BG 신호.
+_DOMINANT_FRACTION_REF = 0.05
+
+# Confidence: cue 간 (a, b) 거리 평균이 이 값 이상이면 confidence 0.
+# 인지 가능 cast 차이 임계.
+_CAST_AGREEMENT_REF = 0.03
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def analyze_bg(bg_srgb: np.ndarray) -> BgColorAnalysis:
+    """배경 sRGB 이미지를 분석.
+
+    Args:
+        bg_srgb: H×W×3 sRGB float [0,1].
+
+    Returns:
+        BgColorAnalysis.
+    """
+    bg_oklab = colorspace.srgb_to_oklab(bg_srgb)
+    L = bg_oklab[..., 0]
+    a = bg_oklab[..., 1]
+    b = bg_oklab[..., 2]
+
+    pcts = np.percentile(L, _TONE_PERCENTILES)
+    cast_a, cast_b, cast_conf, chroma_var = _estimate_wb_cast(L, a, b)
+
+    return BgColorAnalysis(
+        cast_a=cast_a,
+        cast_b=cast_b,
+        cast_confidence=cast_conf,
+        L_black=float(pcts[0]),
+        L_shadow=float(pcts[1]),
+        L_mid=float(pcts[2]),
+        L_highlight=float(pcts[3]),
+        L_white=float(pcts[4]),
+        chroma_variance=chroma_var,
+    )
+
+
+def analyze_fg(fg_srgb: np.ndarray, alpha: np.ndarray) -> FgColorAnalysis:
+    """전경(인물) sRGB 이미지를 분석.
+
+    alpha > _FG_ALPHA_THRESHOLD인 픽셀만 측정 대상.
+
+    Args:
+        fg_srgb: H×W×3 sRGB float [0,1].
+        alpha: H×W float [0,1] matte.
+
+    Returns:
+        FgColorAnalysis. FG 영역이 아예 없으면 identity fallback (NaN 회피).
+    """
+    valid = alpha > _FG_ALPHA_THRESHOLD
+    if not valid.any():
+        # 호출 자체가 잘못된 상황이지만 NaN 전파 방지 — identity 5-point
+        return FgColorAnalysis(
+            L_black=0.0, L_shadow=0.25, L_mid=0.5, L_highlight=0.75, L_white=1.0
+        )
+
+    fg_oklab = colorspace.srgb_to_oklab(fg_srgb)
+    L_valid = fg_oklab[..., 0][valid]
+
+    pcts = np.percentile(L_valid, _TONE_PERCENTILES)
+    return FgColorAnalysis(
+        L_black=float(pcts[0]),
+        L_shadow=float(pcts[1]),
+        L_mid=float(pcts[2]),
+        L_highlight=float(pcts[3]),
+        L_white=float(pcts[4]),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Internal: WB cast estimation (4-cue)
+# ---------------------------------------------------------------------------
+
+
+def _estimate_wb_cast(
+    L: np.ndarray,
+    a: np.ndarray,
+    b: np.ndarray,
+) -> tuple[float, float, float, float]:
+    """Multi-cue WB 추정.
+
+    Cheng 2015 features 기반: average / brightest / dominant chromaticity.
+    (Cheng의 dominant + mode는 Oklab a,b 평면 dominant 1개로 통합 — Oklab은
+    이미 luminance와 분리되어 있어 두 개 따로 둘 이유 없음.)
+
+    Returns:
+        (cast_a, cast_b, confidence, chroma_variance).
+    """
+    # Cue 1: Gray-world
+    gw_a, gw_b, gw_w = _cue_gray_world(a, b)
+
+    # Cue 2: Bright-neutral
+    bn_a, bn_b, bn_w = _cue_bright_neutral(L, a, b)
+
+    # Cue 3: Dominant chromaticity (Oklab a,b 평면 mode)
+    dom_a, dom_b, dom_w, chroma_var = _cue_dominant(a, b)
+
+    # 가중평균 결합
+    total_w = gw_w + bn_w + dom_w
+    cast_a = (gw_a * gw_w + bn_a * bn_w + dom_a * dom_w) / total_w
+    cast_b = (gw_b * gw_w + bn_b * bn_w + dom_b * dom_w) / total_w
+
+    # Confidence: 활성 cue 간 일치도
+    confidence = _cue_agreement(
+        [(gw_a, gw_b, gw_w), (bn_a, bn_b, bn_w), (dom_a, dom_b, dom_w)]
+    )
+
+    return float(cast_a), float(cast_b), confidence, chroma_var
+
+
+def _cue_gray_world(a: np.ndarray, b: np.ndarray) -> tuple[float, float, float]:
+    """Cue 1: 전체 평균. 항상 활성, fixed weight."""
+    return float(np.mean(a)), float(np.mean(b)), _GRAY_WORLD_WEIGHT
+
+
+def _cue_bright_neutral(
+    L: np.ndarray, a: np.ndarray, b: np.ndarray
+) -> tuple[float, float, float]:
+    """Cue 2: 상위 N% 밝기 영역 평균. chroma 클수록 강한 cue.
+
+    가정: 가장 밝은 영역은 직접광 또는 흰 표면 → cast 직접 반영.
+    """
+    L_thresh = float(np.percentile(L, _BRIGHT_NEUTRAL_PCTL))
+    mask = L >= L_thresh
+    if not mask.any():
+        return 0.0, 0.0, 0.0
+
+    bn_a = float(np.mean(a[mask]))
+    bn_b = float(np.mean(b[mask]))
+    chroma = (bn_a * bn_a + bn_b * bn_b) ** 0.5
+    weight = min(1.0, chroma / _BRIGHT_NEUTRAL_CHROMA_REF)
+    return bn_a, bn_b, weight
+
+
+def _cue_dominant(
+    a: np.ndarray, b: np.ndarray
+) -> tuple[float, float, float, float]:
+    """Cue 3: Oklab (a, b) 평면 2D histogram의 peak.
+
+    Cheng 2015의 dominant chromaticity + mode of chromaticity palette를 통합.
+    단색 BG (예: 빨간 벽)에서 매우 강력한 cue — gray-world의 알려진 한계 보완.
+
+    Returns:
+        (dom_a, dom_b, weight, chroma_variance).
+    """
+    flat_a = a.ravel()
+    flat_b = b.ravel()
+
+    H, a_edges, b_edges = np.histogram2d(
+        flat_a,
+        flat_b,
+        bins=_DOMINANT_BINS,
+        range=[
+            (-_OKLAB_AB_HALFRANGE, _OKLAB_AB_HALFRANGE),
+            (-_OKLAB_AB_HALFRANGE, _OKLAB_AB_HALFRANGE),
+        ],
+    )
+
+    # Peak bin
+    peak_idx_flat = int(np.argmax(H))
+    peak_a_idx, peak_b_idx = np.unravel_index(peak_idx_flat, H.shape)
+
+    # Peak bin 안의 실제 픽셀 평균 사용 (bin 중심값을 쓰면 quantization error
+    # 발생 — 예: uniform (0,0) BG에서 0이 bin edge에 위치해 중심값 0.009가
+    # dominant으로 잡힘). bin 안 평균은 quantization 오차 없음.
+    peak_mask = (
+        (flat_a >= a_edges[peak_a_idx])
+        & (flat_a < a_edges[peak_a_idx + 1])
+        & (flat_b >= b_edges[peak_b_idx])
+        & (flat_b < b_edges[peak_b_idx + 1])
+    )
+    if peak_mask.any():
+        dom_a = float(np.mean(flat_a[peak_mask]))
+        dom_b = float(np.mean(flat_b[peak_mask]))
+    else:
+        # 안전 fallback (정상 호출에선 도달 안 함)
+        dom_a = float((a_edges[peak_a_idx] + a_edges[peak_a_idx + 1]) * 0.5)
+        dom_b = float((b_edges[peak_b_idx] + b_edges[peak_b_idx + 1]) * 0.5)
+
+    # Peak fraction = 전체 픽셀 중 dominant bin 픽셀 비율
+    total = flat_a.size
+    peak_count = float(H[peak_a_idx, peak_b_idx])
+    peak_fraction = peak_count / total
+
+    # 비율이 클수록 강한 cue (단색 BG → fraction ≈ 1.0)
+    weight = min(1.0, peak_fraction / _DOMINANT_FRACTION_REF)
+
+    # chroma_variance: a, b 분산의 합 (단색 BG ≈ 0)
+    chroma_variance = float(np.var(flat_a) + np.var(flat_b))
+
+    return dom_a, dom_b, weight, chroma_variance
+
+
+def _cue_agreement(cues: list[tuple[float, float, float]]) -> float:
+    """활성화된 cue 간 (a, b) 평균 거리를 confidence로 변환.
+
+    cues: [(a, b, weight), ...]. weight=0인 cue는 제외.
+    """
+    active = [(a, b) for a, b, w in cues if w > 0]
+
+    if len(active) <= 1:
+        # 활성 cue 1개 이하 — 일치도 측정 불가, 중간 confidence
+        return 0.5
+
+    # 모든 쌍의 거리 평균
+    total_dist = 0.0
+    pairs = 0
+    for i in range(len(active)):
+        for j in range(i + 1, len(active)):
+            da = active[i][0] - active[j][0]
+            db = active[i][1] - active[j][1]
+            total_dist += (da * da + db * db) ** 0.5
+            pairs += 1
+
+    avg_dist = total_dist / pairs
+    # 거리 0이면 confidence 1, _CAST_AGREEMENT_REF 이상이면 0
+    confidence = max(0.0, 1.0 - avg_dist / _CAST_AGREEMENT_REF)
+    return float(confidence)
