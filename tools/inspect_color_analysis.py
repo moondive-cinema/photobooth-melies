@@ -6,6 +6,7 @@
     python inspect_color_analysis.py BG_IMAGE --fg FG_RGBA  # alpha 채널이 FG에 포함된 경우
     python inspect_color_analysis.py BG_IMAGE --grid 4
     python inspect_color_analysis.py BG_IMAGE --cues
+    python inspect_color_analysis.py BG_IMAGE --rgb-zones
     python inspect_color_analysis.py BG_IMAGE --sample 'floor:1500,2700'
 
 요구사항: numpy, Pillow.
@@ -123,6 +124,16 @@ def print_bg(r: BgColorAnalysis) -> None:
     print(f"  Cast confidence:    {r.cast_confidence:.3f}")
     print(f"    {_confidence_label(r.cast_confidence)}")
     print()
+    print("  Sub-casts (Ultimatte ambient/direct insight, measurement only):")
+    print(f"    Ambient        : ({r.ambient_cast_a:+.4f}, {r.ambient_cast_b:+.4f})  "
+          f"conf {r.ambient_confidence:.3f}")
+    if np.isnan(r.direct_cast_a):
+        print(f"    Direct         : unavailable "
+              f"(bright cue weight {r.direct_confidence:.3f} < 0.1)")
+    else:
+        print(f"    Direct         : ({r.direct_cast_a:+.4f}, {r.direct_cast_b:+.4f})  "
+              f"conf {r.direct_confidence:.3f}")
+    print()
     print(f"  Tone anchor (5-point Oklab L):")
     print(f"    L_black     (p1)  = {r.L_black:.3f}")
     print(f"    L_shadow    (p20) = {r.L_shadow:.3f}")
@@ -133,6 +144,16 @@ def print_bg(r: BgColorAnalysis) -> None:
     print()
     print(f"  Chroma variance:    {r.chroma_variance:.6f}")
     print(f"    {_variance_label(r.chroma_variance)}")
+
+
+def print_rgb_zones(r: BgColorAnalysis) -> None:
+    """RGB zone cast (split-toning diagnostic)."""
+    print("─" * 60)
+    print("RGB zone cast (sRGB 0~1, diagnostic)")
+    print("─" * 60)
+    print(f"  Shadow         : R {r.shadow_r:.3f}  G {r.shadow_g:.3f}  B {r.shadow_b:.3f}")
+    print(f"  Midtone        : R {r.midtone_r:.3f}  G {r.midtone_g:.3f}  B {r.midtone_b:.3f}")
+    print(f"  Highlight      : R {r.highlight_r:.3f}  G {r.highlight_g:.3f}  B {r.highlight_b:.3f}")
 
 
 def print_fg(r: FgColorAnalysis) -> None:
@@ -395,6 +416,34 @@ def print_cues(bg_srgb: np.ndarray) -> None:
 
     print(f"\n  chroma_variance: {chroma_var:.6f}  (단색 BG 검출 보조 지표)")
 
+    # Phase 1.5 sub-cast 산출 근거
+    from compositing_proto.core.color_analysis import (
+        _DIRECT_MIN_WEIGHT,
+        _MAX_AMBIENT_WEIGHT,
+    )
+
+    print()
+    print("  Sub-cast computation:")
+    ambient_w_sum = gw_w + dom_w
+    if ambient_w_sum > 1e-6:
+        amb_a = (gw_a * gw_w + dom_a * dom_w) / ambient_w_sum
+        amb_b = (gw_b * gw_w + dom_b * dom_w) / ambient_w_sum
+    else:
+        amb_a = amb_b = 0.0
+    amb_conf = min(1.0, ambient_w_sum / _MAX_AMBIENT_WEIGHT)
+    print(f"    Ambient = gw + dom weighted average")
+    print(f"      gw  weight: {gw_w:.3f},  contribution: ({gw_a:+.4f}, {gw_b:+.4f})")
+    print(f"      dom weight: {dom_w:.3f},  contribution: ({dom_a:+.4f}, {dom_b:+.4f})")
+    print(f"      → ambient: ({amb_a:+.4f}, {amb_b:+.4f}), conf {amb_conf:.3f}")
+
+    print(f"    Direct = bn cue")
+    if bn_w >= _DIRECT_MIN_WEIGHT:
+        print(f"      bn weight: {bn_w:.3f}  → direct: ({bn_a:+.4f}, {bn_b:+.4f}), "
+              f"conf {bn_w:.3f}")
+    else:
+        print(f"      bn weight: {bn_w:.3f}  → BELOW _DIRECT_MIN_WEIGHT "
+              f"({_DIRECT_MIN_WEIGHT}) → unavailable")
+
 
 def _bn_explanation(a: float, b: float, ref: float) -> str:
     chroma = (a * a + b * b) ** 0.5
@@ -442,6 +491,11 @@ def main() -> None:
         action="store_true",
         help="WB 추정의 4-cue 내부 동작 출력 (debug)",
     )
+    p.add_argument(
+        "--rgb-zones",
+        action="store_true",
+        help="RGB zone cast 측정값 출력 (split-toning diagnostic)",
+    )
     args = p.parse_args()
 
     print(f"\nLoading BG: {args.bg}")
@@ -451,6 +505,10 @@ def main() -> None:
     bg_result = analyze_bg(bg)
     print_bg(bg_result)
     print()
+
+    if args.rgb_zones:
+        print_rgb_zones(bg_result)
+        print()
 
     if args.cues:
         print_cues(bg)
