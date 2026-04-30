@@ -129,11 +129,14 @@ def _load_srgb(path: Path) -> np.ndarray:
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
 
 
-def _save_srgb(path: Path, img_srgb: np.ndarray) -> None:
-    """float32 sRGB [0,1] (RGB) → uint8 BGR (cv2) PNG."""
+def _save_srgb(path: Path, img_srgb: np.ndarray, jpeg_quality: int = 95) -> None:
+    """float32 sRGB [0,1] (RGB) → uint8 BGR JPEG.
+
+    검증 단계 속도 우선. q=95는 시각적 무손실에 근접 (4K PNG 1-3MB → JPEG 200-500KB).
+    """
     arr = (np.clip(img_srgb, 0.0, 1.0) * 255).astype(np.uint8)
     bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
-    cv2.imwrite(str(path), bgr)
+    cv2.imwrite(str(path), bgr, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
 
 
 # ---------------------------------------------------------------------------
@@ -164,7 +167,7 @@ def _save_alpha_cache(cache_path: Path, alpha: np.ndarray) -> None:
 
 
 def _composite(
-    fg_srgb: np.ndarray,
+    fg_oklab_base: np.ndarray,
     alpha: np.ndarray,
     bg_srgb: np.ndarray,
     fg_an: FgColorAnalysis,
@@ -175,12 +178,18 @@ def _composite(
     """tone_match → cast_match → straight alpha-over.
 
     합성 결과 + 측정/시간 진단(`CompositeDiag`)을 함께 반환.
+
+    Note:
+        srgb_to_oklab은 호출자가 FG 루프 진입 시 1회 처리 (BG 루프와 무관해
+        같은 FG에 BG 수만큼 반복 변환하지 않게 함). `fg_oklab_base`는
+        호출 사이 비파괴 보존.
     """
     timings: dict[str, float] = {}
+    # CSV/Done 누계 컬럼 호환성 유지 — srgb_to_oklab은 본 함수 밖에서 처리됨.
+    timings["srgb_to_oklab"] = 0.0
 
-    t0 = time.perf_counter()
-    fg_oklab = srgb_to_oklab(fg_srgb)
-    timings["srgb_to_oklab"] = time.perf_counter() - t0
+    # apply_tone_match가 새 배열을 반환하지만 base 보호를 위해 명시적 copy.
+    fg_oklab = fg_oklab_base.copy()
 
     tm_preset = ToneMatchPreset(match_strength=tm_strength)
     t0 = time.perf_counter()
@@ -423,6 +432,7 @@ def _process(args: argparse.Namespace) -> int:
     matting_misses = 0
     totals_bg_analyze = 0.0
     totals_fg_analyze = 0.0
+    totals_fg_oklab = 0.0   # FG-level srgb_to_oklab (BG 루프 밖)
     totals_composite = 0.0  # composite per-step 합 (png_save 제외)
     totals_png_save = 0.0
 
@@ -468,6 +478,14 @@ def _process(args: argparse.Namespace) -> int:
                 f"match_strength={args.match_strength}"
             )
 
+            # FG oklab 1회 변환 (BG 루프 밖 — log_02 분석상 srgb_to_oklab가
+            # 합성 시간의 ~33%, 같은 FG에 대해 BG 수만큼 반복하던 비용 제거).
+            t0 = time.perf_counter()
+            fg_oklab_base = srgb_to_oklab(fg_srgb)
+            fg_oklab_dt = time.perf_counter() - t0
+            totals_fg_oklab += fg_oklab_dt
+            print(f"  [fg oklab convert] {fg_oklab_dt:.3f}s")
+
             for bg_idx, bg_path in enumerate(bg_paths, start=1):
                 cache_key = bg_path.name
                 if cache_key not in bg_cache:
@@ -487,11 +505,11 @@ def _process(args: argparse.Namespace) -> int:
                 grid_panels: list[tuple[str, np.ndarray]] = []
                 for cfg_idx, cfg in enumerate(configs):
                     composite, diag = _composite(
-                        fg_srgb, alpha, bg_srgb,
+                        fg_oklab_base, alpha, bg_srgb,
                         fg_an, bg_an,
                         args.match_strength, cfg,
                     )
-                    out_name = f"{fg_path.stem}__{bg_path.stem}__{cfg.filename_tag}.png"
+                    out_name = f"{fg_path.stem}__{bg_path.stem}__{cfg.filename_tag}.jpg"
                     t0 = time.perf_counter()
                     _save_srgb(individual_dir / out_name, composite)
                     diag.timings["png_save"] = time.perf_counter() - t0
@@ -550,8 +568,12 @@ def _process(args: argparse.Namespace) -> int:
 
                 if args.strength_grid:
                     grid_img = _hconcat_grid(grid_panels)
-                    grid_name = f"{fg_path.stem}__{bg_path.stem}__grid.png"
-                    cv2.imwrite(str(grid_dir / grid_name), grid_img)
+                    grid_name = f"{fg_path.stem}__{bg_path.stem}__grid.jpg"
+                    cv2.imwrite(
+                        str(grid_dir / grid_name),
+                        grid_img,
+                        [cv2.IMWRITE_JPEG_QUALITY, 95],
+                    )
     finally:
         csv_file.close()
 
@@ -563,8 +585,9 @@ def _process(args: argparse.Namespace) -> int:
     print(f"  matting:         {totals_matting:6.1f}s   (FG miss {matting_misses})")
     print(f"  bg_analyze:      {totals_bg_analyze:6.1f}s   ({len(bg_paths)} BG)")
     print(f"  fg_analyze:      {totals_fg_analyze:6.1f}s   ({len(fg_paths)} FG)")
+    print(f"  fg_oklab convert:{totals_fg_oklab:6.1f}s   (FG-level, BG 루프 밖)")
     print(f"  composite total: {totals_composite:6.1f}s   (per-step → log.csv)")
-    print(f"  png_save:        {totals_png_save:6.1f}s")
+    print(f"  jpg_save:        {totals_png_save:6.1f}s")
     print(f"Output: {run_dir}")
     print(f"Log:    {csv_path}")
     return 0
