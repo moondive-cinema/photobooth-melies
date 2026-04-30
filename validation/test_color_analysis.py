@@ -33,6 +33,38 @@ def _synth_uniform_cast_bg(
     return colorspace.oklab_to_srgb(oklab)
 
 
+def _synth_split_toned_bg(
+    shadow_rgb: tuple[float, float, float],
+    midtone_rgb: tuple[float, float, float],
+    highlight_rgb: tuple[float, float, float],
+    size: int = 512,
+) -> np.ndarray:
+    """Luminance gradient에 zone별 다른 RGB 값을 적용한 split-toned BG.
+
+    수직 gradient: 위(highlight) → 아래(shadow). 각 영역에 지정 색조.
+    Zone 경계에 luminance_zone_weights smoothness 반영하도록 그라데이션 사용.
+    """
+    bg = np.zeros((size, size, 3), dtype=np.float32)
+    third = size // 3
+
+    # Top third: highlight
+    bg[:third, :, 0] = highlight_rgb[0]
+    bg[:third, :, 1] = highlight_rgb[1]
+    bg[:third, :, 2] = highlight_rgb[2]
+
+    # Middle third: midtone
+    bg[third:2 * third, :, 0] = midtone_rgb[0]
+    bg[third:2 * third, :, 1] = midtone_rgb[1]
+    bg[third:2 * third, :, 2] = midtone_rgb[2]
+
+    # Bottom third: shadow
+    bg[2 * third:, :, 0] = shadow_rgb[0]
+    bg[2 * third:, :, 1] = shadow_rgb[1]
+    bg[2 * third:, :, 2] = shadow_rgb[2]
+
+    return bg
+
+
 def _synth_sunset_bg(size: int = 512) -> np.ndarray:
     """Mixed lighting BG: 하단 warm magenta + 상단 일부 흰 highlight (sun).
 
@@ -387,3 +419,70 @@ def test_phase1_5_single_cast_unchanged():
 
     assert abs(bg.cast_a - (-0.006)) < 0.005
     assert abs(bg.cast_b - (-0.012)) < 0.005
+
+
+# ---------------------------------------------------------------------------
+# Phase 1.5 Commit 3: RGB zone cast (260430)
+# ---------------------------------------------------------------------------
+
+
+def test_rgb_zone_grayscale_gradient_bg():
+    """그레이스케일 gradient BG: 모든 zone에서 R≈G≈B (무채), 단조 luminance.
+
+    균일 BG는 Oklab L이 1개 zone에만 떨어져 다른 zone empty (0,0,0).
+    Gradient는 3 zone 모두 픽셀 채워져 zone semantic 자체를 검증.
+    """
+    grad = np.linspace(0.0, 1.0, 256, dtype=np.float32)[:, None]
+    srgb = np.zeros((256, 256, 3), dtype=np.float32)
+    srgb[..., 0] = srgb[..., 1] = srgb[..., 2] = grad
+    bg = analyze_bg(srgb)
+
+    zones = [
+        ("shadow",    bg.shadow_r,    bg.shadow_g,    bg.shadow_b),
+        ("midtone",   bg.midtone_r,   bg.midtone_g,   bg.midtone_b),
+        ("highlight", bg.highlight_r, bg.highlight_g, bg.highlight_b),
+    ]
+    for name, r, g, b_val in zones:
+        assert abs(r - g) < 0.01, f"{name} R-G mismatch: {r:.3f} vs {g:.3f}"
+        assert abs(g - b_val) < 0.01, f"{name} G-B mismatch: {g:.3f} vs {b_val:.3f}"
+
+    s_avg = (bg.shadow_r + bg.shadow_g + bg.shadow_b) / 3
+    m_avg = (bg.midtone_r + bg.midtone_g + bg.midtone_b) / 3
+    h_avg = (bg.highlight_r + bg.highlight_g + bg.highlight_b) / 3
+    assert s_avg < m_avg < h_avg, f"Zone luminance not monotonic: {s_avg}/{m_avg}/{h_avg}"
+
+
+def test_rgb_zone_split_toned_bg():
+    """Split-toned BG: shadow=cool, highlight=warm. Zone에 반영."""
+    srgb = _synth_split_toned_bg(
+        shadow_rgb=(0.10, 0.12, 0.20),     # cool blue
+        midtone_rgb=(0.50, 0.50, 0.50),    # neutral
+        highlight_rgb=(0.90, 0.80, 0.60),  # warm orange
+        size=512,
+    )
+    bg = analyze_bg(srgb)
+
+    # Shadow는 B > R (cool)
+    assert bg.shadow_b > bg.shadow_r
+    # Highlight는 R > B (warm)
+    assert bg.highlight_r > bg.highlight_b
+    # Midtone은 거의 중성
+    assert abs(bg.midtone_r - bg.midtone_b) < 0.05
+
+
+def test_rgb_zone_does_not_break_oklab_pipeline():
+    """RGB zone 추가가 Oklab 기반 cast/anchor 측정에 영향 없음 (회귀)."""
+    rng = np.random.RandomState(42)
+    srgb = rng.rand(256, 256, 3).astype(np.float32)
+    bg = analyze_bg(srgb)
+
+    # 기존 필드들이 정상 범위
+    assert -0.4 < bg.cast_a < 0.4
+    assert -0.4 < bg.cast_b < 0.4
+    assert 0.0 <= bg.cast_confidence <= 1.0
+    # 5-point monotonic
+    assert (bg.L_black <= bg.L_shadow <= bg.L_mid
+            <= bg.L_highlight <= bg.L_white)
+    # 신규 RGB zone도 정상 범위
+    assert 0.0 <= bg.shadow_r <= 1.0
+    assert 0.0 <= bg.highlight_b <= 1.0

@@ -86,6 +86,18 @@ class BgColorAnalysis:
     direct_cast_b: float        # bright cue weight < _DIRECT_MIN_WEIGHT 시 NaN
     direct_confidence: float    # bright cue weight 자체
 
+    # RGB zone cast (sRGB 0~1, diagnostic — Nuke split-toning reference)
+    # zone weight는 Oklab L 기반 (cast_match와 동일).
+    shadow_r: float
+    shadow_g: float
+    shadow_b: float
+    midtone_r: float
+    midtone_g: float
+    midtone_b: float
+    highlight_r: float
+    highlight_g: float
+    highlight_b: float
+
 
 @dataclass(frozen=True)
 class FgColorAnalysis:
@@ -174,6 +186,9 @@ def analyze_bg(bg_srgb: np.ndarray) -> BgColorAnalysis:
     ambient_a, ambient_b, ambient_conf = ambient
     direct_a, direct_b, direct_conf = direct
 
+    # Phase 1.5: RGB zone cast (split-toning diagnostic)
+    shadow_rgb, midtone_rgb, highlight_rgb = _compute_rgb_zone_casts(bg_srgb, L)
+
     return BgColorAnalysis(
         cast_a=cast_a,
         cast_b=cast_b,
@@ -184,13 +199,23 @@ def analyze_bg(bg_srgb: np.ndarray) -> BgColorAnalysis:
         L_highlight=float(pcts[3]),
         L_white=float(pcts[4]),
         chroma_variance=chroma_var,
-        # Phase 1.5
+        # ambient/direct sub-cast
         ambient_cast_a=ambient_a,
         ambient_cast_b=ambient_b,
         ambient_confidence=ambient_conf,
         direct_cast_a=direct_a,
         direct_cast_b=direct_b,
         direct_confidence=direct_conf,
+        # RGB zone cast
+        shadow_r=shadow_rgb[0],
+        shadow_g=shadow_rgb[1],
+        shadow_b=shadow_rgb[2],
+        midtone_r=midtone_rgb[0],
+        midtone_g=midtone_rgb[1],
+        midtone_b=midtone_rgb[2],
+        highlight_r=highlight_rgb[0],
+        highlight_g=highlight_rgb[1],
+        highlight_b=highlight_rgb[2],
     )
 
 
@@ -443,3 +468,46 @@ def _compute_sub_casts(
     direct_conf = float(bn_w)
 
     return (ambient_a, ambient_b, ambient_conf), (direct_a, direct_b, direct_conf)
+
+
+def _compute_rgb_zone_casts(
+    bg_srgb: np.ndarray,
+    L: np.ndarray,
+) -> tuple[
+    tuple[float, float, float],  # shadow (r, g, b)
+    tuple[float, float, float],  # midtone
+    tuple[float, float, float],  # highlight
+]:
+    """L 채널 zone weight로 sRGB R/G/B 평균 측정.
+
+    Zone 정의는 cast_match와 동일 (luminance_zone_weights 함수 재사용).
+    합산 weight는 BG 전체에서 1.0이 안 될 수 있음 (zone 사이 경계는 soft).
+
+    출력 9 개. Diagnostic 용도 — Nuke split-toning workflow에 직접 비교
+    reference. 향후 v1.7+ split-toning cast 도입 시 직접 활용 가능.
+
+    Note: BG는 전체 영역 측정 (alpha 무관). FG와 달리 매핑 잔여 문제 없음.
+
+    Args:
+        bg_srgb: H×W×3 sRGB float [0,1].
+        L: H×W Oklab L 채널. analyze_bg에서 이미 계산됨, 재사용.
+
+    Returns:
+        (shadow_rgb, midtone_rgb, highlight_rgb), each (r, g, b) tuple.
+    """
+    shadow_w, midtone_w, highlight_w = colorspace.luminance_zone_weights(L)
+
+    def _weighted_mean_rgb(weights: np.ndarray) -> tuple[float, float, float]:
+        w_sum = float(weights.sum())
+        if w_sum < 1e-6:
+            return (0.0, 0.0, 0.0)
+        r = float((bg_srgb[..., 0] * weights).sum() / w_sum)
+        g = float((bg_srgb[..., 1] * weights).sum() / w_sum)
+        b = float((bg_srgb[..., 2] * weights).sum() / w_sum)
+        return (r, g, b)
+
+    return (
+        _weighted_mean_rgb(shadow_w),
+        _weighted_mean_rgb(midtone_w),
+        _weighted_mean_rgb(highlight_w),
+    )
