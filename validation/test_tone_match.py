@@ -1,12 +1,17 @@
 """Sanity tests for tone_match.
 
-합성 Oklab 배열로 단일 mid shift tone matching 동작 검증.
+합성 Oklab 배열로 단일 mid shift tone matching + Gaussian key dampening 동작 검증.
 """
 
 import numpy as np
 
 from compositing_proto.core.color_analysis import BgColorAnalysis, FgColorAnalysis
-from compositing_proto.core.tone_match import ToneMatchPreset, apply_tone_match
+from compositing_proto.core.tone_match import (
+    KEY_FALLOFF_SIGMA,
+    KEY_TARGET,
+    ToneMatchPreset,
+    apply_tone_match,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -27,7 +32,9 @@ def _bg(black=0.1, shadow=0.3, mid=0.5, highlight=0.7, white=0.9) -> BgColorAnal
     )
 
 
-def _fg(black=0.0, shadow=0.25, mid=0.5, highlight=0.75, white=1.0) -> FgColorAnalysis:
+# default mid=KEY_TARGET 으로 두어 dampening 영향이 없는 테스트 작성을 단순화.
+# Dampening 자체는 별도 신규 테스트에서 검증.
+def _fg(black=0.0, shadow=0.3, mid=0.6, highlight=0.85, white=1.0) -> FgColorAnalysis:
     return FgColorAnalysis(
         L_black=black, L_shadow=shadow, L_mid=mid, L_highlight=highlight, L_white=white,
     )
@@ -40,6 +47,13 @@ def _make_oklab(L_values: np.ndarray, a: float = 0.05, b: float = -0.03) -> np.n
     arr[..., 0] = L_values
     arr[..., 1] = a
     arr[..., 2] = b
+    return arr
+
+
+def _make_oklab_at_L(L_value: float, shape: tuple[int, int] = (16, 16)) -> np.ndarray:
+    """단일 L 값으로 균일한 Oklab 배열."""
+    arr = np.zeros((*shape, 3), dtype=np.float32)
+    arr[..., 0] = L_value
     return arr
 
 
@@ -90,18 +104,18 @@ def test_dtype_shape_preserved():
 
 
 # ---------------------------------------------------------------------------
-# Mid shift 동작 테스트
+# Mid shift 동작 테스트 — 모두 fg.L_mid=KEY_TARGET (weight=1.0) 조건에서 검증.
 # ---------------------------------------------------------------------------
 
 
 def test_proportional_shift():
-    """FG mid 0.4, BG mid 0.7, strength 1.0 → 모든 픽셀 L에 +0.3."""
+    """fg.L_mid=KEY_TARGET, BG mid 0.9, strength 1.0 → 모든 픽셀 L에 +0.3."""
     L = np.linspace(0.0, 0.6, 16, dtype=np.float32)[None, :].repeat(16, axis=0)
     fg_oklab = _make_oklab(L)
     out = apply_tone_match(
         fg_oklab,
-        _fg(mid=0.4),
-        _bg(mid=0.7),
+        _fg(mid=0.6),
+        _bg(mid=0.9),
         ToneMatchPreset(match_strength=1.0),
     )
     expected = L + 0.3
@@ -109,10 +123,10 @@ def test_proportional_shift():
 
 
 def test_strength_interpolation():
-    """match_strength=0.5 → shift의 절반 적용."""
+    """match_strength=0.5 → shift의 절반 적용 (key_weight=1.0)."""
     L = np.linspace(0.0, 0.6, 16, dtype=np.float32)[None, :].repeat(16, axis=0)
     fg_oklab = _make_oklab(L)
-    fg_a, bg_a = _fg(mid=0.3), _bg(mid=0.5)  # full shift = +0.2
+    fg_a, bg_a = _fg(mid=0.6), _bg(mid=0.8)  # raw shift = +0.2
 
     full = apply_tone_match(fg_oklab, fg_a, bg_a, ToneMatchPreset(match_strength=1.0))
     half = apply_tone_match(fg_oklab, fg_a, bg_a, ToneMatchPreset(match_strength=0.5))
@@ -122,26 +136,26 @@ def test_strength_interpolation():
 
 
 def test_high_key_bg_lifts_fg():
-    """BG mid > FG mid → 출력 L mean > 입력 L mean."""
+    """BG mid > FG mid (둘 다 target 근처) → 출력 L mean > 입력 L mean."""
     L = np.linspace(0.1, 0.6, 64, dtype=np.float32)[None, :].repeat(16, axis=0)
     fg_oklab = _make_oklab(L)
     out = apply_tone_match(
         fg_oklab,
-        _fg(mid=0.35),
-        _bg(mid=0.65),  # high-key
+        _fg(mid=0.6),
+        _bg(mid=0.8),  # high-key
         ToneMatchPreset(match_strength=1.0),
     )
     assert out[..., 0].mean() > L.mean()
 
 
 def test_low_key_bg_lowers_fg():
-    """BG mid < FG mid → 출력 L mean < 입력 L mean."""
+    """BG mid < FG mid (둘 다 target 근처) → 출력 L mean < 입력 L mean."""
     L = np.linspace(0.4, 0.9, 64, dtype=np.float32)[None, :].repeat(16, axis=0)
     fg_oklab = _make_oklab(L)
     out = apply_tone_match(
         fg_oklab,
-        _fg(mid=0.65),
-        _bg(mid=0.35),  # low-key
+        _fg(mid=0.6),
+        _bg(mid=0.4),  # low-key
         ToneMatchPreset(match_strength=1.0),
     )
     assert out[..., 0].mean() < L.mean()
@@ -153,8 +167,8 @@ def test_dynamic_range_preserved():
     fg_oklab = _make_oklab(L)
     out = apply_tone_match(
         fg_oklab,
-        _fg(mid=0.45),
-        _bg(mid=0.5),  # tiny shift, no clipping
+        _fg(mid=0.6),
+        _bg(mid=0.65),  # tiny shift, no clipping
         ToneMatchPreset(match_strength=1.0),
     )
     in_range = np.percentile(L, 99) - np.percentile(L, 1)
@@ -168,8 +182,97 @@ def test_clip_at_extremes():
     fg_oklab = _make_oklab(L)
     out = apply_tone_match(
         fg_oklab,
-        _fg(mid=0.4),
-        _bg(mid=0.6),  # shift = +0.2 → 0.95 + 0.2 = 1.15 → clip to 1.0
+        _fg(mid=0.6),
+        _bg(mid=0.8),  # raw shift = +0.2 → 0.95 + 0.2 = 1.15 → clip to 1.0
         ToneMatchPreset(match_strength=1.0),
     )
     assert abs(out[0, 0, 0] - 1.0) < 1e-6
+
+
+# ---------------------------------------------------------------------------
+# Gaussian key dampening 테스트
+# ---------------------------------------------------------------------------
+
+
+def test_dampening_at_target():
+    """fg.L_mid == KEY_TARGET → key_weight=1.0, full mid_shift 적용."""
+    L_in = 0.5
+    fg_oklab = _make_oklab_at_L(L_in)
+    out = apply_tone_match(
+        fg_oklab,
+        _fg(mid=KEY_TARGET),
+        _bg(mid=KEY_TARGET + 0.1),  # raw shift +0.1
+        ToneMatchPreset(match_strength=1.0),
+    )
+    assert abs(out[0, 0, 0] - (L_in + 0.1)) < 1e-5
+
+
+def test_dampening_at_one_sigma():
+    """fg.L_mid가 KEY_TARGET ± σ → weight ≈ exp(-1) ≈ 0.367."""
+    L_in = 0.5
+    fg_oklab = _make_oklab_at_L(L_in)
+    out = apply_tone_match(
+        fg_oklab,
+        _fg(mid=KEY_TARGET + KEY_FALLOFF_SIGMA),  # distance = σ
+        _bg(mid=KEY_TARGET + KEY_FALLOFF_SIGMA + 0.1),  # raw shift +0.1
+        ToneMatchPreset(match_strength=1.0),
+    )
+    expected_weight = float(np.exp(-1.0))
+    expected_shift = 0.1 * expected_weight
+    assert abs(out[0, 0, 0] - (L_in + expected_shift)) < 1e-4
+
+
+def test_dampening_at_two_sigma():
+    """fg.L_mid가 KEY_TARGET ± 2σ → weight ≈ exp(-4) ≈ 0.018, shift 거의 0."""
+    L_in = 0.5
+    fg_oklab = _make_oklab_at_L(L_in)
+    out = apply_tone_match(
+        fg_oklab,
+        _fg(mid=KEY_TARGET + 2 * KEY_FALLOFF_SIGMA),  # distance = 2σ
+        _bg(mid=KEY_TARGET + 2 * KEY_FALLOFF_SIGMA + 0.1),
+        ToneMatchPreset(match_strength=1.0),
+    )
+    expected_weight = float(np.exp(-4.0))
+    expected_shift = 0.1 * expected_weight
+    assert abs(out[0, 0, 0] - (L_in + expected_shift)) < 1e-4
+
+
+def test_dampening_smooth_falloff():
+    """fg.L_mid 인접 두 값 → 출력 차이가 매끄럽게 변화 (이산점 X)."""
+    L_in = 0.5
+    fg_oklab = _make_oklab_at_L(L_in)
+    out1 = apply_tone_match(
+        fg_oklab,
+        _fg(mid=0.65), _bg(mid=0.75),
+        ToneMatchPreset(match_strength=1.0),
+    )
+    out2 = apply_tone_match(
+        fg_oklab,
+        _fg(mid=0.66), _bg(mid=0.76),
+        ToneMatchPreset(match_strength=1.0),
+    )
+    # Gaussian이 연속이므로 두 출력 차이가 작아야 함.
+    diff = abs(out1[0, 0, 0] - out2[0, 0, 0])
+    assert diff < 0.01
+
+
+def test_dampening_symmetric():
+    """fg.L_mid가 target ± δ → 두 케이스 weight 동일."""
+    L_in = 0.5
+    fg_oklab = _make_oklab_at_L(L_in)
+    delta = 0.10
+    raw_shift = 0.1
+    out_low = apply_tone_match(
+        fg_oklab,
+        _fg(mid=KEY_TARGET - delta),
+        _bg(mid=KEY_TARGET - delta + raw_shift),
+        ToneMatchPreset(match_strength=1.0),
+    )
+    out_high = apply_tone_match(
+        fg_oklab,
+        _fg(mid=KEY_TARGET + delta),
+        _bg(mid=KEY_TARGET + delta + raw_shift),
+        ToneMatchPreset(match_strength=1.0),
+    )
+    # raw shift, weight 모두 동일 → 출력 동일
+    assert abs(out_low[0, 0, 0] - out_high[0, 0, 0]) < 1e-5

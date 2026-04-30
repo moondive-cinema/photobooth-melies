@@ -20,6 +20,7 @@ import csv
 import sys
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -34,7 +35,12 @@ from compositing_proto.core.color_analysis import (
     analyze_fg,
 )
 from compositing_proto.core.colorspace import oklab_to_srgb, srgb_to_oklab
-from compositing_proto.core.tone_match import ToneMatchPreset, apply_tone_match
+from compositing_proto.core.tone_match import (
+    KEY_FALLOFF_SIGMA,
+    KEY_TARGET,
+    ToneMatchPreset,
+    apply_tone_match,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -82,7 +88,10 @@ class CompositeDiag:
     bg_L_mid: float
     bg_range: tuple[float, float]
     mid_shift: float
-    effective_shift: float
+    key_distance: float        # |fg_L_mid - KEY_TARGET|
+    key_weight: float          # exp(-(distance/SIGMA)^2)
+    effective_total: float     # match_strength × key_weight
+    effective_shift: float     # mid_shift × effective_total
 
     # cast_match
     bg_cast: tuple[float, float]
@@ -251,13 +260,22 @@ def _composite(
     composite = np.clip(composite, 0.0, 1.0)
     timings["alpha_over"] = time.perf_counter() - t0
 
+    # tone_match dampening 재계산 (CompositeDiag 노출용 — 알고리즘 내부와 동일 식)
+    key_distance = abs(fg_an.L_mid - KEY_TARGET)
+    key_weight = float(np.exp(-(key_distance / KEY_FALLOFF_SIGMA) ** 2))
+    effective_total = tm_strength * key_weight
+    mid_shift = bg_an.L_mid - fg_an.L_mid
+
     diag = CompositeDiag(
         fg_L_mid=fg_an.L_mid,
         fg_range=(fg_an.L_black, fg_an.L_white),
         bg_L_mid=bg_an.L_mid,
         bg_range=(bg_an.L_black, bg_an.L_white),
-        mid_shift=bg_an.L_mid - fg_an.L_mid,
-        effective_shift=(bg_an.L_mid - fg_an.L_mid) * tm_strength,
+        mid_shift=mid_shift,
+        key_distance=key_distance,
+        key_weight=key_weight,
+        effective_total=effective_total,
+        effective_shift=mid_shift * effective_total,
         bg_cast=(bg_an.cast_a, bg_an.cast_b),
         eff_cast_a_mean=eff_cast_a_mean,
         eff_cast_b_mean=eff_cast_b_mean,
@@ -313,7 +331,9 @@ _CSV_HEADER = [
     "fg_L_mid", "fg_L_black", "fg_L_white",
     "bg_L_mid", "bg_L_black", "bg_L_white",
     # tone_match 계산
-    "mid_shift", "effective_shift", "match_strength",
+    "mid_shift", "match_strength",
+    "key_distance", "key_weight",
+    "effective_shift", "effective_total",
     # cast_match 입력
     "bg_cast_a", "bg_cast_b",
     "strength_shadow", "strength_midtone", "strength_highlight",
@@ -348,7 +368,9 @@ def _csv_row(
         fg_stem, bg_stem, cfg.label,
         f6(diag.fg_L_mid), f6(diag.fg_range[0]), f6(diag.fg_range[1]),
         f6(diag.bg_L_mid), f6(diag.bg_range[0]), f6(diag.bg_range[1]),
-        f6(diag.mid_shift), f6(diag.effective_shift), f6(match_strength),
+        f6(diag.mid_shift), f6(match_strength),
+        f6(diag.key_distance), f6(diag.key_weight),
+        f6(diag.effective_shift), f6(diag.effective_total),
         f6(diag.bg_cast[0]), f6(diag.bg_cast[1]),
         f6(cfg.shadow), f6(cfg.midtone), f6(cfg.highlight),
         f6(diag.eff_cast_a_mean), f6(diag.eff_cast_b_mean),
@@ -372,8 +394,10 @@ def _process(args: argparse.Namespace) -> int:
     output_dir = Path(args.output_dir)
     cache_dir = Path(args.cache_dir)
 
-    individual_dir = output_dir / "individual"
-    grid_dir = output_dir / "grid"
+    run_name = args.run_name or datetime.now().strftime("run_%Y-%m-%d_%H-%M-%S")
+    run_dir = output_dir / run_name
+    individual_dir = run_dir / "individual"
+    grid_dir = run_dir / "grid"
     for d in (individual_dir, grid_dir, cache_dir):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -402,7 +426,7 @@ def _process(args: argparse.Namespace) -> int:
     totals_composite = 0.0  # composite per-step 합 (png_save 제외)
     totals_png_save = 0.0
 
-    csv_path = output_dir / "log.csv"
+    csv_path = run_dir / "log.csv"
     csv_file = csv_path.open("w", newline="")
     csv_writer = csv.writer(csv_file)
     csv_writer.writerow(_CSV_HEADER)
@@ -440,7 +464,8 @@ def _process(args: argparse.Namespace) -> int:
             totals_fg_analyze += time.perf_counter() - t0
             print(
                 f"  fg.L_mid={fg_an.L_mid:.3f}  "
-                f"fg.range=[{fg_an.L_black:.3f}, {fg_an.L_white:.3f}]"
+                f"fg.range=[{fg_an.L_black:.3f}, {fg_an.L_white:.3f}]  "
+                f"match_strength={args.match_strength}"
             )
 
             for bg_idx, bg_path in enumerate(bg_paths, start=1):
@@ -482,8 +507,10 @@ def _process(args: argparse.Namespace) -> int:
                     if len(configs) > 1:
                         print(f"    [{cfg.label}]")
                     print(
-                        f"    tone: mid_shift={diag.mid_shift:+.3f} "
-                        f"(eff {diag.effective_shift:+.3f}, strength={args.match_strength})"
+                        f"    tone: mid_shift={diag.mid_shift:+.3f}  "
+                        f"key_dist={diag.key_distance:.3f}  "
+                        f"weight={diag.key_weight:.2f}  "
+                        f"eff={diag.effective_shift:+.3f}"
                     )
                     print(
                         f"    cast: a_mean={diag.eff_cast_a_mean:+.3f} "
@@ -492,7 +519,7 @@ def _process(args: argparse.Namespace) -> int:
                         f"b_max={diag.eff_cast_b_max:+.3f}"
                     )
                     print(
-                        f"    out: L.range=[{diag.out_L_min:.3f}, {diag.out_L_max:.3f}]  "
+                        f"    out:  L.range=[{diag.out_L_min:.3f}, {diag.out_L_max:.3f}]  "
                         f"clipped={diag.clipped_ratio * 100:.3f}%"
                     )
 
@@ -538,7 +565,7 @@ def _process(args: argparse.Namespace) -> int:
     print(f"  fg_analyze:      {totals_fg_analyze:6.1f}s   ({len(fg_paths)} FG)")
     print(f"  composite total: {totals_composite:6.1f}s   (per-step → log.csv)")
     print(f"  png_save:        {totals_png_save:6.1f}s")
-    print(f"Output: {output_dir}")
+    print(f"Output: {run_dir}")
     print(f"Log:    {csv_path}")
     return 0
 
@@ -551,6 +578,12 @@ def main() -> int:
     p.add_argument("--fg-dir", type=Path, default=Path("data/fg_samples"))
     p.add_argument("--output-dir", type=Path, default=Path("output/phase2_preview"))
     p.add_argument("--cache-dir", type=Path, default=Path(".cache/alpha"))
+    p.add_argument(
+        "--run-name",
+        type=str,
+        default=None,
+        help="출력 서브폴더 이름. 미지정 시 timestamp 자동 (run_YYYY-MM-DD_HH-MM-SS).",
+    )
     p.add_argument(
         "--strength-grid",
         action="store_true",
