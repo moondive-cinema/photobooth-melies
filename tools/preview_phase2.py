@@ -1,14 +1,15 @@
-"""tools/preview_phase2.py — Phase 2 (tone_match + cast_match) 시각 검증 스크립트.
+"""tools/preview_phase2.py — Phase 2 (anchor_match + cast_match) 시각 검증 스크립트.
 
 목적:
-- Phase 2-A `match_strength` default 결정용 자료 생성
-- Phase 2-B `strength_*` 조합 default 결정용 자료 생성 (--strength-grid)
+- Phase 2-A v4 anchor matching 결과 검증 (`--match-white/black/mid` 조합)
+- Phase 2-B `strength_*` 조합 default 결정용 자료 (`--strength-grid`)
 - Alpha gating 동작 시각 확인 (헤어 엣지 잔여 검증)
-- BG/FG 측정값 + tone shift + cast 적용량 + 단계별 timing 진단 로그 (콘솔 + CSV)
+- BG/FG 측정값 + anchor 정합 + cast 적용량 + 단계별 timing 진단 로그 (콘솔 + CSV)
 
 사용법:
     python tools/preview_phase2.py --bg-dir data/bg_candidates
     python tools/preview_phase2.py --bg-dir data/bg_candidates --strength-grid
+    python tools/preview_phase2.py --bg-dir data/bg_candidates --bg-preset-dir data/bg_presets
 
 본 스크립트는 도구만 제공. default 확정은 출력물 보고 결정 후 별도 commit.
 """
@@ -26,7 +27,14 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from compositing_proto.matting.birefnet_matting import BiRefNetMatter
+from compositing_proto.core.anchor_match import (
+    AnchorMatchPreset,
+    BgAnchors,
+    FgAnchors,
+    GAMMA_MAX,
+    GAMMA_MIN,
+    apply_anchor_match,
+)
 from compositing_proto.core.cast_match import CastMatchPreset, apply_cast_match
 from compositing_proto.core.color_analysis import (
     BgColorAnalysis,
@@ -35,16 +43,13 @@ from compositing_proto.core.color_analysis import (
     analyze_fg,
 )
 from compositing_proto.core.colorspace import oklab_to_srgb, srgb_to_oklab
-from compositing_proto.core.tone_match import (
-    KEY_FALLOFF_SIGMA,
-    KEY_TARGET,
-    ToneMatchPreset,
-    apply_tone_match,
-)
+from compositing_proto.matting.birefnet_matting import BiRefNetMatter
+from compositing_proto.preset.bg_anchor_resolver import resolve_bg_anchors
+from compositing_proto.preset.fg_anchor_resolver import resolve_fg_anchors
 
 
 # ---------------------------------------------------------------------------
-# Strength configurations
+# Strength configurations (cast_match)
 # ---------------------------------------------------------------------------
 
 
@@ -82,16 +87,30 @@ _STRENGTH_GRID = [
 class CompositeDiag:
     """한 (FG × BG × cfg) 합성의 측정 결과 — 콘솔 + CSV 양쪽 소비."""
 
-    # tone_match
+    # FG anchor 입력 (resolver 결과)
     fg_L_mid: float
-    fg_range: tuple[float, float]
-    bg_L_mid: float
-    bg_range: tuple[float, float]
-    mid_shift: float
-    key_distance: float        # |fg_L_mid - KEY_TARGET|
-    key_weight: float          # exp(-(distance/SIGMA)^2)
-    effective_total: float     # match_strength × key_weight
-    effective_shift: float     # mid_shift × effective_total
+    fg_L_black: float
+    fg_L_white: float
+
+    # BG anchor 진단
+    bg_L_mid: float                 # bg_anchors.L_mid (= percentile)
+    bg_white_pct: float             # BgColorAnalysis.L_white (raw 99th)
+    bg_black_pct: float             # BgColorAnalysis.L_black (raw 1st)
+    bg_white_diffuse: float         # bg_anchors.L_white (labeled or estimated)
+    bg_black_diffuse: float         # bg_anchors.L_black
+    bg_white_source: str            # "labeled" | "estimated" | "degenerate_fallback"
+    bg_black_source: str
+
+    # AnchorMatchPreset
+    match_white: float
+    match_black: float
+    match_mid: float
+
+    # anchor_match 계산
+    target_white: float             # Step 1 결과
+    target_black: float
+    gamma_target: float             # closed-form gamma (1.0 if match_mid==0)
+    gamma_applied: float            # match_mid 적용 후 (1.0 if match_mid==0)
 
     # cast_match
     bg_cast: tuple[float, float]
@@ -162,6 +181,39 @@ def _save_alpha_cache(cache_path: Path, alpha: np.ndarray) -> None:
 
 
 # ---------------------------------------------------------------------------
+# anchor_match diagnostic recompute
+# ---------------------------------------------------------------------------
+
+
+def _compute_anchor_match_diag(
+    fg_anchors: FgAnchors,
+    bg_anchors: BgAnchors,
+    preset: AnchorMatchPreset,
+) -> tuple[float, float, float, float]:
+    """(target_white, target_black, gamma_target, gamma_applied) 재계산.
+
+    apply_anchor_match 내부 식과 동일. 진단 노출용 (CompositeDiag/CSV).
+    match_mid==0 일 때 gamma는 (1.0, 1.0) identity.
+    """
+    tw = (1.0 - preset.match_white) * fg_anchors.L_white + preset.match_white * bg_anchors.L_white
+    tb = (1.0 - preset.match_black) * fg_anchors.L_black + preset.match_black * bg_anchors.L_black
+
+    if preset.match_mid <= 0.0:
+        return tw, tb, 1.0, 1.0
+
+    eps = 1e-6
+    fg_range = max(fg_anchors.L_white - fg_anchors.L_black, eps)
+    target_range = max(tw - tb, eps)
+    fg_mid_norm = (fg_anchors.L_mid - fg_anchors.L_black) / fg_range
+    bg_mid_norm = (bg_anchors.L_mid - tb) / target_range
+    fg_m = float(np.clip(fg_mid_norm, eps, 1.0 - eps))
+    bg_m = float(np.clip(bg_mid_norm, eps, 1.0 - eps))
+    gamma_target = float(np.clip(np.log(bg_m) / np.log(fg_m), GAMMA_MIN, GAMMA_MAX))
+    gamma_applied = 1.0 + (gamma_target - 1.0) * preset.match_mid
+    return tw, tb, gamma_target, gamma_applied
+
+
+# ---------------------------------------------------------------------------
 # Composition
 # ---------------------------------------------------------------------------
 
@@ -172,31 +224,30 @@ def _composite(
     bg_srgb: np.ndarray,
     fg_an: FgColorAnalysis,
     bg_an: BgColorAnalysis,
-    tm_strength: float,
+    fg_anchors: FgAnchors,
+    bg_anchors: BgAnchors,
+    anchor_preset: AnchorMatchPreset,
     cfg: StrengthConfig,
 ) -> tuple[np.ndarray, CompositeDiag]:
-    """tone_match → cast_match → straight alpha-over.
+    """anchor_match → cast_match → straight alpha-over.
 
     합성 결과 + 측정/시간 진단(`CompositeDiag`)을 함께 반환.
 
     Note:
-        srgb_to_oklab은 호출자가 FG 루프 진입 시 1회 처리 (BG 루프와 무관해
-        같은 FG에 BG 수만큼 반복 변환하지 않게 함). `fg_oklab_base`는
+        srgb_to_oklab은 호출자가 FG 루프 진입 시 1회 처리. fg_oklab_base는
         호출 사이 비파괴 보존.
     """
     timings: dict[str, float] = {}
-    # CSV/Done 누계 컬럼 호환성 유지 — srgb_to_oklab은 본 함수 밖에서 처리됨.
+    # CSV/Done 누계 컬럼 호환성 — srgb_to_oklab은 본 함수 밖에서 처리됨.
     timings["srgb_to_oklab"] = 0.0
 
-    # apply_tone_match가 새 배열을 반환하지만 base 보호를 위해 명시적 copy.
+    # apply_anchor_match가 새 배열을 반환하지만 base 보호를 위해 명시적 copy.
     fg_oklab = fg_oklab_base.copy()
 
-    tm_preset = ToneMatchPreset(match_strength=tm_strength)
     t0 = time.perf_counter()
-    fg_oklab = apply_tone_match(fg_oklab, fg_an, bg_an, tm_preset)
-    timings["tone_match"] = time.perf_counter() - t0
+    fg_oklab = apply_anchor_match(fg_oklab, fg_anchors, bg_anchors, anchor_preset)
+    timings["anchor_match"] = time.perf_counter() - t0
 
-    # confidence 미곱 — 의미 모호성 미해결 (handover doc §4)
     cm_preset = CastMatchPreset(
         a=bg_an.cast_a,
         b=bg_an.cast_b,
@@ -235,7 +286,7 @@ def _composite(
         eff_cast_a_max = 0.0
         eff_cast_b_max = 0.0
 
-    # 출력 L 통계 — Oklab L 기준 (post tone+cast, pre srgb conversion)
+    # 출력 L 통계 — Oklab L 기준 (post anchor+cast, pre srgb conversion)
     L_post = fg_oklab[..., 0]
     if mask.any():
         L_vals = L_post[mask]
@@ -269,22 +320,29 @@ def _composite(
     composite = np.clip(composite, 0.0, 1.0)
     timings["alpha_over"] = time.perf_counter() - t0
 
-    # tone_match dampening 재계산 (CompositeDiag 노출용 — 알고리즘 내부와 동일 식)
-    key_distance = abs(fg_an.L_mid - KEY_TARGET)
-    key_weight = float(np.exp(-(key_distance / KEY_FALLOFF_SIGMA) ** 2))
-    effective_total = tm_strength * key_weight
-    mid_shift = bg_an.L_mid - fg_an.L_mid
+    # anchor_match 진단 재계산 (apply_anchor_match 내부와 동일 식)
+    target_white, target_black, gamma_target, gamma_applied = _compute_anchor_match_diag(
+        fg_anchors, bg_anchors, anchor_preset,
+    )
 
     diag = CompositeDiag(
-        fg_L_mid=fg_an.L_mid,
-        fg_range=(fg_an.L_black, fg_an.L_white),
-        bg_L_mid=bg_an.L_mid,
-        bg_range=(bg_an.L_black, bg_an.L_white),
-        mid_shift=mid_shift,
-        key_distance=key_distance,
-        key_weight=key_weight,
-        effective_total=effective_total,
-        effective_shift=mid_shift * effective_total,
+        fg_L_mid=fg_anchors.L_mid,
+        fg_L_black=fg_anchors.L_black,
+        fg_L_white=fg_anchors.L_white,
+        bg_L_mid=bg_anchors.L_mid,
+        bg_white_pct=bg_an.L_white,
+        bg_black_pct=bg_an.L_black,
+        bg_white_diffuse=bg_anchors.L_white,
+        bg_black_diffuse=bg_anchors.L_black,
+        bg_white_source=bg_anchors.white_source,
+        bg_black_source=bg_anchors.black_source,
+        match_white=anchor_preset.match_white,
+        match_black=anchor_preset.match_black,
+        match_mid=anchor_preset.match_mid,
+        target_white=target_white,
+        target_black=target_black,
+        gamma_target=gamma_target,
+        gamma_applied=gamma_applied,
         bg_cast=(bg_an.cast_a, bg_an.cast_b),
         eff_cast_a_mean=eff_cast_a_mean,
         eff_cast_b_mean=eff_cast_b_mean,
@@ -336,13 +394,17 @@ def _hconcat_grid(panels: list[tuple[str, np.ndarray]]) -> np.ndarray:
 _CSV_HEADER = [
     # 식별
     "fg_stem", "bg_stem", "strength_label",
-    # tone_match 입력
+    # FG anchor 입력 (resolver 결과)
     "fg_L_mid", "fg_L_black", "fg_L_white",
-    "bg_L_mid", "bg_L_black", "bg_L_white",
-    # tone_match 계산
-    "mid_shift", "match_strength",
-    "key_distance", "key_weight",
-    "effective_shift", "effective_total",
+    # BG anchor 진단 (percentile + diffuse + source)
+    "bg_L_mid", "bg_white_pct", "bg_black_pct",
+    "bg_white_diffuse", "bg_black_diffuse",
+    "bg_white_source", "bg_black_source",
+    # anchor_match preset
+    "match_white", "match_black", "match_mid",
+    # anchor_match 계산 결과
+    "target_white", "target_black",
+    "gamma_target", "gamma_applied",
     # cast_match 입력
     "bg_cast_a", "bg_cast_b",
     "strength_shadow", "strength_midtone", "strength_highlight",
@@ -351,8 +413,8 @@ _CSV_HEADER = [
     # 출력 통계
     "out_L_min", "out_L_max", "clipped_ratio",
     # 시간
-    "t_srgb_to_oklab", "t_tone_match", "t_cast_match", "t_oklab_to_srgb",
-    "t_bg_resize", "t_alpha_over", "t_png_save", "t_pair_total",
+    "t_srgb_to_oklab", "t_anchor_match", "t_cast_match", "t_oklab_to_srgb",
+    "t_bg_resize", "t_alpha_over", "t_jpeg_save", "t_pair_total",
 ]
 
 
@@ -361,7 +423,6 @@ def _csv_row(
     bg_stem: str,
     cfg: StrengthConfig,
     diag: CompositeDiag,
-    match_strength: float,
 ) -> list[str]:
     """diag → CSV row (`_CSV_HEADER`와 1:1 대응, 측정값 6자리 / 시간 4자리)."""
     t = diag.timings
@@ -375,21 +436,36 @@ def _csv_row(
 
     return [
         fg_stem, bg_stem, cfg.label,
-        f6(diag.fg_L_mid), f6(diag.fg_range[0]), f6(diag.fg_range[1]),
-        f6(diag.bg_L_mid), f6(diag.bg_range[0]), f6(diag.bg_range[1]),
-        f6(diag.mid_shift), f6(match_strength),
-        f6(diag.key_distance), f6(diag.key_weight),
-        f6(diag.effective_shift), f6(diag.effective_total),
+        f6(diag.fg_L_mid), f6(diag.fg_L_black), f6(diag.fg_L_white),
+        f6(diag.bg_L_mid), f6(diag.bg_white_pct), f6(diag.bg_black_pct),
+        f6(diag.bg_white_diffuse), f6(diag.bg_black_diffuse),
+        diag.bg_white_source, diag.bg_black_source,
+        f6(diag.match_white), f6(diag.match_black), f6(diag.match_mid),
+        f6(diag.target_white), f6(diag.target_black),
+        f6(diag.gamma_target), f6(diag.gamma_applied),
         f6(diag.bg_cast[0]), f6(diag.bg_cast[1]),
         f6(cfg.shadow), f6(cfg.midtone), f6(cfg.highlight),
         f6(diag.eff_cast_a_mean), f6(diag.eff_cast_b_mean),
         f6(diag.eff_cast_a_max), f6(diag.eff_cast_b_max),
         f6(diag.out_L_min), f6(diag.out_L_max), f6(diag.clipped_ratio),
-        f4(t.get("srgb_to_oklab", 0.0)), f4(t.get("tone_match", 0.0)),
+        f4(t.get("srgb_to_oklab", 0.0)), f4(t.get("anchor_match", 0.0)),
         f4(t.get("cast_match", 0.0)), f4(t.get("oklab_to_srgb", 0.0)),
         f4(t.get("bg_resize", 0.0)), f4(t.get("alpha_over", 0.0)),
-        f4(t.get("png_save", 0.0)), f4(pair_total),
+        f4(t.get("jpeg_save", 0.0)), f4(pair_total),
     ]
+
+
+# ---------------------------------------------------------------------------
+# BG preset path lookup
+# ---------------------------------------------------------------------------
+
+
+def _bg_preset_path(bg_preset_dir: Path | None, bg_path: Path) -> Path | None:
+    """BG 파일에 대응하는 preset JSON path. 없거나 dir 미지정이면 None."""
+    if bg_preset_dir is None:
+        return None
+    candidate = bg_preset_dir / f"{bg_path.stem}.json"
+    return candidate if candidate.exists() else None
 
 
 # ---------------------------------------------------------------------------
@@ -402,6 +478,7 @@ def _process(args: argparse.Namespace) -> int:
     fg_dir = Path(args.fg_dir)
     output_dir = Path(args.output_dir)
     cache_dir = Path(args.cache_dir)
+    bg_preset_dir = Path(args.bg_preset_dir) if args.bg_preset_dir else None
 
     run_name = args.run_name or datetime.now().strftime("run_%Y-%m-%d_%H-%M-%S")
     run_dir = output_dir / run_name
@@ -418,11 +495,22 @@ def _process(args: argparse.Namespace) -> int:
         return 0
 
     configs = _STRENGTH_GRID if args.strength_grid else [_DEFAULT]
+    anchor_preset = AnchorMatchPreset(
+        match_white=args.match_white,
+        match_black=args.match_black,
+        match_mid=args.match_mid,
+    )
     print(f"Strength configs: {[c.label for c in configs]}")
-    print(f"match_strength: {args.match_strength}")
+    print(
+        f"AnchorMatchPreset: match_white={anchor_preset.match_white:.2f}  "
+        f"match_black={anchor_preset.match_black:.2f}  "
+        f"match_mid={anchor_preset.match_mid:.2f}"
+    )
+    if bg_preset_dir is not None:
+        print(f"BG preset dir: {bg_preset_dir}")
 
-    # BG 분석 캐시 (BG당 1회)
-    bg_cache: dict[str, tuple[np.ndarray, BgColorAnalysis]] = {}
+    # BG 분석/anchor 캐시 (BG당 1회)
+    bg_cache: dict[str, tuple[np.ndarray, BgColorAnalysis, BgAnchors]] = {}
 
     # Lazy BiRefNet 인스턴스
     matter: BiRefNetMatter | None = None
@@ -430,11 +518,11 @@ def _process(args: argparse.Namespace) -> int:
     # 시간 누계 (Done. 요약용)
     totals_matting = 0.0
     matting_misses = 0
-    totals_bg_analyze = 0.0
+    totals_bg_analyze = 0.0    # analyze_bg + bg srgb_to_oklab + resolve_bg_anchors
     totals_fg_analyze = 0.0
-    totals_fg_oklab = 0.0   # FG-level srgb_to_oklab (BG 루프 밖)
-    totals_composite = 0.0  # composite per-step 합 (png_save 제외)
-    totals_png_save = 0.0
+    totals_fg_oklab = 0.0      # FG-level srgb_to_oklab (BG 루프 밖)
+    totals_composite = 0.0     # composite per-step 합 (jpeg_save 제외)
+    totals_jpeg_save = 0.0
 
     csv_path = run_dir / "log.csv"
     csv_file = csv_path.open("w", newline="")
@@ -471,11 +559,12 @@ def _process(args: argparse.Namespace) -> int:
 
             t0 = time.perf_counter()
             fg_an = analyze_fg(fg_srgb, alpha)
+            fg_anchors = resolve_fg_anchors(fg_an)
             totals_fg_analyze += time.perf_counter() - t0
             print(
-                f"  fg.L_mid={fg_an.L_mid:.3f}  "
-                f"fg.range=[{fg_an.L_black:.3f}, {fg_an.L_white:.3f}]  "
-                f"match_strength={args.match_strength}"
+                f"  fg.L_mid={fg_anchors.L_mid:.3f}  "
+                f"fg.range=[{fg_anchors.L_black:.3f}, {fg_anchors.L_white:.3f}]  "
+                f"source={fg_anchors.source}"
             )
 
             # FG oklab 1회 변환 (BG 루프 밖 — log_02 분석상 srgb_to_oklab가
@@ -492,14 +581,23 @@ def _process(args: argparse.Namespace) -> int:
                     bg_srgb = _load_srgb(bg_path)
                     t0 = time.perf_counter()
                     bg_an = analyze_bg(bg_srgb)
+                    # resolver는 oklab 채널 필요 → 별도 변환 (BG당 1회만)
+                    bg_oklab = srgb_to_oklab(bg_srgb)
+                    bg_anchors = resolve_bg_anchors(
+                        bg_oklab, bg_an,
+                        preset_path=_bg_preset_path(bg_preset_dir, bg_path),
+                    )
                     totals_bg_analyze += time.perf_counter() - t0
-                    bg_cache[cache_key] = (bg_srgb, bg_an)
-                bg_srgb, bg_an = bg_cache[cache_key]
+                    bg_cache[cache_key] = (bg_srgb, bg_an, bg_anchors)
+                bg_srgb, bg_an, bg_anchors = bg_cache[cache_key]
                 print(f"  [BG {bg_idx}/{len(bg_paths)}] {bg_path.name}")
                 print(
-                    f"    bg.L_mid={bg_an.L_mid:.3f}  "
-                    f"bg.range=[{bg_an.L_black:.3f}, {bg_an.L_white:.3f}]  "
+                    f"    bg.L_mid={bg_anchors.L_mid:.3f}  "
                     f"bg.cast=({bg_an.cast_a:+.3f}, {bg_an.cast_b:+.3f})"
+                )
+                print(
+                    f"    bg.white={bg_anchors.L_white:.3f}({bg_anchors.white_source})  "
+                    f"bg.black={bg_anchors.L_black:.3f}({bg_anchors.black_source})"
                 )
 
                 grid_panels: list[tuple[str, np.ndarray]] = []
@@ -507,17 +605,18 @@ def _process(args: argparse.Namespace) -> int:
                     composite, diag = _composite(
                         fg_oklab_base, alpha, bg_srgb,
                         fg_an, bg_an,
-                        args.match_strength, cfg,
+                        fg_anchors, bg_anchors, anchor_preset,
+                        cfg,
                     )
                     out_name = f"{fg_path.stem}__{bg_path.stem}__{cfg.filename_tag}.jpg"
                     t0 = time.perf_counter()
                     _save_srgb(individual_dir / out_name, composite)
-                    diag.timings["png_save"] = time.perf_counter() - t0
+                    diag.timings["jpeg_save"] = time.perf_counter() - t0
 
                     # 누계
                     for step, dt in diag.timings.items():
-                        if step == "png_save":
-                            totals_png_save += dt
+                        if step == "jpeg_save":
+                            totals_jpeg_save += dt
                         else:
                             totals_composite += dt
 
@@ -525,10 +624,9 @@ def _process(args: argparse.Namespace) -> int:
                     if len(configs) > 1:
                         print(f"    [{cfg.label}]")
                     print(
-                        f"    tone: mid_shift={diag.mid_shift:+.3f}  "
-                        f"key_dist={diag.key_distance:.3f}  "
-                        f"weight={diag.key_weight:.2f}  "
-                        f"eff={diag.effective_shift:+.3f}"
+                        f"    tone: target=[{diag.target_black:.3f}, {diag.target_white:.3f}]  "
+                        f"gamma_target={diag.gamma_target:.3f}  "
+                        f"gamma_applied={diag.gamma_applied:.3f}"
                     )
                     print(
                         f"    cast: a_mean={diag.eff_cast_a_mean:+.3f} "
@@ -547,23 +645,18 @@ def _process(args: argparse.Namespace) -> int:
                         pair_total = sum(t.values())
                         print(
                             f"    [timing] srgb_to_oklab={t['srgb_to_oklab']:.3f}s  "
-                            f"tone={t['tone_match']:.3f}s  "
+                            f"anchor={t['anchor_match']:.3f}s  "
                             f"cast={t['cast_match']:.3f}s  "
                             f"oklab_to_srgb={t['oklab_to_srgb']:.3f}s"
                         )
                         print(
                             f"             bg_resize={t['bg_resize']:.3f}s  "
                             f"alpha_over={t['alpha_over']:.3f}s  "
-                            f"png_save={t['png_save']:.3f}s"
+                            f"jpeg_save={t['jpeg_save']:.3f}s"
                         )
                         print(f"             total={pair_total:.3f}s")
 
-                    csv_writer.writerow(
-                        _csv_row(
-                            fg_path.stem, bg_path.stem, cfg, diag,
-                            args.match_strength,
-                        )
-                    )
+                    csv_writer.writerow(_csv_row(fg_path.stem, bg_path.stem, cfg, diag))
                     grid_panels.append((cfg.label, composite))
 
                 if args.strength_grid:
@@ -583,11 +676,11 @@ def _process(args: argparse.Namespace) -> int:
         f"\nDone. {n_pairs} (BG × FG) pairs × {len(configs)} configs in {elapsed:.1f}s"
     )
     print(f"  matting:         {totals_matting:6.1f}s   (FG miss {matting_misses})")
-    print(f"  bg_analyze:      {totals_bg_analyze:6.1f}s   ({len(bg_paths)} BG)")
-    print(f"  fg_analyze:      {totals_fg_analyze:6.1f}s   ({len(fg_paths)} FG)")
+    print(f"  bg_analyze:      {totals_bg_analyze:6.1f}s   ({len(bg_paths)} BG, incl. resolve)")
+    print(f"  fg_analyze:      {totals_fg_analyze:6.1f}s   ({len(fg_paths)} FG, incl. resolve)")
     print(f"  fg_oklab convert:{totals_fg_oklab:6.1f}s   (FG-level, BG 루프 밖)")
     print(f"  composite total: {totals_composite:6.1f}s   (per-step → log.csv)")
-    print(f"  jpg_save:        {totals_png_save:6.1f}s")
+    print(f"  jpeg_save:       {totals_jpeg_save:6.1f}s")
     print(f"Output: {run_dir}")
     print(f"Log:    {csv_path}")
     return 0
@@ -595,7 +688,7 @@ def _process(args: argparse.Namespace) -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser(
-        description="Phase 2 (tone_match + cast_match) preview generator",
+        description="Phase 2 (anchor_match + cast_match) preview generator",
     )
     p.add_argument("--bg-dir", type=Path, required=True, help="BG 이미지 디렉토리")
     p.add_argument("--fg-dir", type=Path, default=Path("data/fg_samples"))
@@ -608,15 +701,34 @@ def main() -> int:
         help="출력 서브폴더 이름. 미지정 시 timestamp 자동 (run_YYYY-MM-DD_HH-MM-SS).",
     )
     p.add_argument(
-        "--strength-grid",
-        action="store_true",
-        help="strength config 4종 매트릭스 생성. 기본은 default 1종만.",
+        "--bg-preset-dir",
+        type=Path,
+        default=None,
+        help="BG preset JSON 디렉토리. BG 파일명 stem과 매칭 ({stem}.json). "
+        "미지정 또는 미매칭 시 fallback estimator 사용.",
     )
     p.add_argument(
-        "--match-strength",
+        "--strength-grid",
+        action="store_true",
+        help="cast_match strength config 4종 매트릭스 생성. 기본은 default 1종만.",
+    )
+    p.add_argument(
+        "--match-white",
         type=float,
         default=1.0,
-        help="ToneMatchPreset.match_strength (default 1.0)",
+        help="AnchorMatchPreset.match_white (default 1.0)",
+    )
+    p.add_argument(
+        "--match-black",
+        type=float,
+        default=1.0,
+        help="AnchorMatchPreset.match_black (default 1.0)",
+    )
+    p.add_argument(
+        "--match-mid",
+        type=float,
+        default=0.0,
+        help="AnchorMatchPreset.match_mid (default 0.0, off)",
     )
     p.add_argument(
         "--matting-resolution",
