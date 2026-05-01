@@ -27,25 +27,20 @@ MIN_CAST_CONFIDENCE = 0.3
 cast-relative gating 신뢰 X → 2차 fallback (bounded percentile)으로.
 """
 
-# 공통 (white/black)
+# White estimator 전용
 CLIP_CEILING = 0.99
-"""LMS 채널 ceiling 도달 → chroma 정보 무효."""
-
-FLOOR_CEILING = 0.02
-"""0에 깔린 픽셀 (CLIP_CEILING의 대칭)."""
+"""LMS 채널 ceiling 도달 → chroma 정보 무효 (white estimator 전용)."""
 
 MIN_ACHROMATIC_COUNT_RATIO = 0.005
 """0.5% 이상 후보 있어야 1차 사용. 통계 noise 회피."""
 
 PERCENTILE_MARGIN = 2.0
-"""클립 가장자리 anti-aliasing fringe 회피."""
+"""White 2차 fallback에서 클립 가장자리 anti-aliasing fringe 회피용.
+Black은 sRGB에서 0 floor void가 흔치 않아 margin 적용을 폐지 (v2 §2)."""
 
 FALLBACK_PERCENTILE_FLOOR = 90.0
 """white 2차 percentile 하한. clip 비율 매우 낮을 때 percentile이 97~99까지
 올라가면 noise 민감 → 90 floor가 안정성 확보."""
-
-FALLBACK_BLACK_PERCENTILE_CAP = 10.0
-"""black 2차 percentile 상한 (대칭)."""
 
 
 # ---------------------------------------------------------------------------
@@ -121,10 +116,12 @@ def estimate_bg_diffuse_black(
     a: np.ndarray,
     b: np.ndarray,
 ) -> tuple[float, float, float]:
-    """라벨 없는 BG에서 디퓨즈 블랙 추정.
+    """BG에서 디퓨즈 블랙 추정. 1st percentile 직접 사용.
 
-    Saturation gating은 효과 약함 (어두운 픽셀의 C 자체가 작음).
-    Bounded percentile만으로 충분.
+    margin 없는 이유 (v2 §2): black에서는 white의 specular/clip 회피 같은
+    정당화가 약함. 0 floor void는 sRGB에서 흔치 않고, 흔치 않은 영역을
+    위해 모든 BG에 over-lift 적용은 잘못된 trade. v4 fallback 첫 검증 결과
+    모든 BG에서 black이 +0.03~+0.12 lift된 회귀 데이터 기반.
 
     Args:
         L, a, b: BG Oklab 채널 (각각 H×W).
@@ -132,12 +129,12 @@ def estimate_bg_diffuse_black(
     Returns:
         (L_black, a_at_black, b_at_black). a/b는 진단용.
     """
-    floor_ratio = float((L < FLOOR_CEILING).mean())
-    pct = min(1.0 + floor_ratio * 100.0 + PERCENTILE_MARGIN, FALLBACK_BLACK_PERCENTILE_CAP)
+    pct = 1.0
     L_black = float(np.percentile(L, pct))
 
-    pct_lo = max(pct - 2.0, 0.5)
-    pct_hi = min(pct + 2.0, 99.5)
+    # near_black 영역 (a/b 측정용): 1~3 percentile 좁은 window
+    pct_lo = 0.5
+    pct_hi = 3.0
     near_black = (L >= np.percentile(L, pct_lo)) & (L <= np.percentile(L, pct_hi))
     if near_black.any():
         a_at = float(np.mean(a[near_black]))

@@ -8,7 +8,6 @@ import numpy as np
 from compositing_proto.preset.fallback_estimators import (
     ACHROMATIC_C_THRESHOLD,
     CLIP_CEILING,
-    FALLBACK_BLACK_PERCENTILE_CAP,
     FALLBACK_PERCENTILE_FLOOR,
     estimate_bg_diffuse_black,
     estimate_bg_diffuse_white,
@@ -197,47 +196,41 @@ def test_estimate_white_fallback_when_no_achromatic():
 # ---------------------------------------------------------------------------
 
 
-def test_estimate_black_with_normal_bg():
-    """floor 없는 BG: bounded percentile 1.0 + margin → 3.0 근처."""
+def test_estimate_black_uses_1st_percentile():
+    """estimate_bg_diffuse_black의 L_black은 1st percentile과 일치 (margin 없음)."""
     rng = np.random.default_rng(0)
-    L = rng.uniform(0.1, 0.9, size=(200, 200)).astype(np.float32)
+    L = rng.uniform(0.1, 0.9, size=(256, 256)).astype(np.float32)
     a = np.zeros_like(L)
     b = np.zeros_like(L)
     L_black, _, _ = estimate_bg_diffuse_black(L, a, b)
-    # floor_ratio ≈ 0 → pct = 1.0 + 0 + 2.0 = 3.0
-    # uniform [0.1, 0.9]의 3rd percentile ≈ 0.124
-    assert 0.1 < L_black < 0.2
+    assert abs(L_black - float(np.percentile(L, 1.0))) < 1e-6
 
 
-def test_estimate_black_rejects_floor_void():
-    """30% 영역이 0.0 floor: 그 영역 제외하고 측정.
+def test_estimate_black_no_margin_for_void_bg():
+    """0 floor void 있어도 1st percentile 그대로 사용 (margin 없음).
 
-    70%는 회색 0.4, 30%는 floor 0.01. floor_ratio=0.30, pct = 1+30+2 = 33,
-    cap 10 적용 → 10. percentile 10 계산 시 0.30 floor + 0.70 회색 분포에서 10번째.
-    floor 30%이므로 10th도 floor 영역 (0.01 근처).
+    v1에서는 floor_ratio 비례 percentile lift로 0.30 floor면 pct=10까지 올라가
+    L_black이 floor 영역에 머물렀음. v2는 margin 폐지 → 1st percentile 직접.
     """
     L, a, b = _two_region_bg(
         region1_L=0.01, region1_a=0.0, region1_b=0.0, region1_ratio=0.30,  # floor
         region2_L=0.40, region2_a=0.0, region2_b=0.0,
     )
     L_black, _, _ = estimate_bg_diffuse_black(L, a, b)
-    # floor_ratio = 0.30 → pct = 33, cap 10 → 10. 10th percentile of [floor=0.01, gray=0.4]:
-    # 30%가 floor → 0~30 percentile 모두 floor → 10th ≈ 0.01
-    # FALLBACK_BLACK_PERCENTILE_CAP이 floor 영역 안 빠져나가는 한계.
-    # 단, near_black 영역 평균은 여전히 floor 근처 → black anchor가 floor에 가까움.
-    # 본 테스트는 "추정이 정상 동작 (NaN 없음)"만 검증.
-    assert 0.0 <= L_black <= 0.1
+    # 30%가 floor 0.01 → 1st percentile = 0.01
+    assert abs(L_black - float(np.percentile(L, 1.0))) < 1e-6
 
 
 def test_estimate_black_with_no_void():
-    """floor=0 영역 0%: percentile 1.0 + 2.0 = 3.0."""
+    """floor=0 영역 0%: 1st percentile 직접 사용."""
     rng = np.random.default_rng(0)
     L = rng.uniform(0.05, 0.95, size=(200, 200)).astype(np.float32)
     a = np.zeros_like(L)
     b = np.zeros_like(L)
     L_black, _, _ = estimate_bg_diffuse_black(L, a, b)
-    # floor_ratio ≈ 0 → pct = 3.0, uniform [0.05, 0.95]의 3rd percentile ≈ 0.077
-    assert 0.05 < L_black < 0.15
+    # uniform [0.05, 0.95]의 1st percentile ≈ 0.059
+    assert 0.04 < L_black < 0.10
+    assert abs(L_black - float(np.percentile(L, 1.0))) < 1e-6
 
 
 # ---------------------------------------------------------------------------
@@ -250,4 +243,3 @@ def test_constants_have_sane_values():
     assert 0.0 < ACHROMATIC_C_THRESHOLD < 0.1
     assert 0.9 < CLIP_CEILING < 1.0
     assert 80.0 <= FALLBACK_PERCENTILE_FLOOR <= 99.0
-    assert 1.0 <= FALLBACK_BLACK_PERCENTILE_CAP <= 20.0
