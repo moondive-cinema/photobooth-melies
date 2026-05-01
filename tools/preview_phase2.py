@@ -45,6 +45,7 @@ from compositing_proto.core.color_analysis import (
 from compositing_proto.core.colorspace import oklab_to_srgb, srgb_to_oklab
 from compositing_proto.matting.birefnet_matting import BiRefNetMatter
 from compositing_proto.preset.bg_anchor_resolver import resolve_bg_anchors
+from compositing_proto.preset.cast_resolver import derive_bg_cast_for_match
 from compositing_proto.preset.fg_anchor_resolver import resolve_fg_anchors
 
 
@@ -112,8 +113,16 @@ class CompositeDiag:
     gamma_target: float             # closed-form gamma (1.0 if match_mid==0)
     gamma_applied: float            # match_mid 적용 후 (1.0 if match_mid==0)
 
-    # cast_match
-    bg_cast: tuple[float, float]
+    # cast_match 입력 결정 (v2: white anchor + image-wide 가중)
+    cast_a_image_wide: float        # BgColorAnalysis.cast_a
+    cast_b_image_wide: float
+    cast_a_anchor: float             # bg_anchors.white_a
+    cast_b_anchor: float
+    cast_weight_label: float         # blend weight (0=image-wide, 1=anchor)
+    cast_a_used: float               # apply_cast_match에 실제 입력된 a
+    cast_b_used: float
+
+    # cast_match 적용량
     eff_cast_a_mean: float
     eff_cast_b_mean: float
     eff_cast_a_max: float
@@ -228,6 +237,7 @@ def _composite(
     bg_anchors: BgAnchors,
     anchor_preset: AnchorMatchPreset,
     cfg: StrengthConfig,
+    cast_weight_label: float,
 ) -> tuple[np.ndarray, CompositeDiag]:
     """anchor_match → cast_match → straight alpha-over.
 
@@ -248,9 +258,13 @@ def _composite(
     fg_oklab = apply_anchor_match(fg_oklab, fg_anchors, bg_anchors, anchor_preset)
     timings["anchor_match"] = time.perf_counter() - t0
 
+    # v2: cast 입력을 white anchor + image-wide 가중으로 결정 (cast_resolver helper).
+    cast_a_used, cast_b_used = derive_bg_cast_for_match(
+        bg_anchors=bg_anchors, bg_an=bg_an, weight_label=cast_weight_label,
+    )
     cm_preset = CastMatchPreset(
-        a=bg_an.cast_a,
-        b=bg_an.cast_b,
+        a=cast_a_used,
+        b=cast_b_used,
         strength_shadow=cfg.shadow,
         strength_midtone=cfg.midtone,
         strength_highlight=cfg.highlight,
@@ -343,7 +357,13 @@ def _composite(
         target_black=target_black,
         gamma_target=gamma_target,
         gamma_applied=gamma_applied,
-        bg_cast=(bg_an.cast_a, bg_an.cast_b),
+        cast_a_image_wide=float(bg_an.cast_a),
+        cast_b_image_wide=float(bg_an.cast_b),
+        cast_a_anchor=float(bg_anchors.white_a),
+        cast_b_anchor=float(bg_anchors.white_b),
+        cast_weight_label=cast_weight_label,
+        cast_a_used=cast_a_used,
+        cast_b_used=cast_b_used,
         eff_cast_a_mean=eff_cast_a_mean,
         eff_cast_b_mean=eff_cast_b_mean,
         eff_cast_a_max=eff_cast_a_max,
@@ -405,8 +425,11 @@ _CSV_HEADER = [
     # anchor_match 계산 결과
     "target_white", "target_black",
     "gamma_target", "gamma_applied",
-    # cast_match 입력
-    "bg_cast_a", "bg_cast_b",
+    # cast_match 입력 결정 (v2: white anchor + image-wide 가중)
+    "bg_cast_a_image_wide", "bg_cast_b_image_wide",
+    "bg_cast_a_anchor", "bg_cast_b_anchor",
+    "cast_weight_label",
+    "cast_a_used", "cast_b_used",
     "strength_shadow", "strength_midtone", "strength_highlight",
     # cast_match 적용량
     "eff_cast_a_mean", "eff_cast_b_mean", "eff_cast_a_max", "eff_cast_b_max",
@@ -443,7 +466,10 @@ def _csv_row(
         f6(diag.match_white), f6(diag.match_black), f6(diag.match_mid),
         f6(diag.target_white), f6(diag.target_black),
         f6(diag.gamma_target), f6(diag.gamma_applied),
-        f6(diag.bg_cast[0]), f6(diag.bg_cast[1]),
+        f6(diag.cast_a_image_wide), f6(diag.cast_b_image_wide),
+        f6(diag.cast_a_anchor), f6(diag.cast_b_anchor),
+        f6(diag.cast_weight_label),
+        f6(diag.cast_a_used), f6(diag.cast_b_used),
         f6(cfg.shadow), f6(cfg.midtone), f6(cfg.highlight),
         f6(diag.eff_cast_a_mean), f6(diag.eff_cast_b_mean),
         f6(diag.eff_cast_a_max), f6(diag.eff_cast_b_max),
@@ -480,7 +506,10 @@ def _process(args: argparse.Namespace) -> int:
     cache_dir = Path(args.cache_dir)
     bg_preset_dir = Path(args.bg_preset_dir) if args.bg_preset_dir else None
 
-    run_name = args.run_name or datetime.now().strftime("run_%Y-%m-%d_%H-%M-%S")
+    # 출력 폴더 = run_{timestamp}[_run-name].
+    # --run-name 미지정 시 timestamp만, 지정 시 timestamp 뒤에 결합 (정렬 보존 + 라벨).
+    timestamp = datetime.now().strftime("run_%Y-%m-%d_%H-%M-%S")
+    run_name = f"{timestamp}_{args.run_name}" if args.run_name else timestamp
     run_dir = output_dir / run_name
     individual_dir = run_dir / "individual"
     grid_dir = run_dir / "grid"
@@ -506,6 +535,7 @@ def _process(args: argparse.Namespace) -> int:
         f"match_black={anchor_preset.match_black:.2f}  "
         f"match_mid={anchor_preset.match_mid:.2f}"
     )
+    print(f"cast_weight_label: {args.cast_weight_label:.2f}")
     if bg_preset_dir is not None:
         print(f"BG preset dir: {bg_preset_dir}")
 
@@ -607,6 +637,7 @@ def _process(args: argparse.Namespace) -> int:
                         fg_an, bg_an,
                         fg_anchors, bg_anchors, anchor_preset,
                         cfg,
+                        args.cast_weight_label,
                     )
                     out_name = f"{fg_path.stem}__{bg_path.stem}__{cfg.filename_tag}.jpg"
                     t0 = time.perf_counter()
@@ -729,6 +760,13 @@ def main() -> int:
         type=float,
         default=0.0,
         help="AnchorMatchPreset.match_mid (default 0.0, off)",
+    )
+    p.add_argument(
+        "--cast-weight-label",
+        type=float,
+        default=0.7,
+        help="derive_bg_cast_for_match weight_label (default 0.7). "
+        "0.0=image-wide만 (v1 동작), 1.0=white anchor만.",
     )
     p.add_argument(
         "--matting-resolution",
