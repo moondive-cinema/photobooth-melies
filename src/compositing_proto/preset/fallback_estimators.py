@@ -116,11 +116,15 @@ def estimate_bg_black(
     a: np.ndarray,
     b: np.ndarray,
 ) -> tuple[float, float, float]:
-    """BG에서 black anchor 추정. 1st percentile 직접 사용.
+    """BG에서 black anchor 추정. 0.1 percentile 직접 사용.
 
     이름에 "diffuse" 없는 이유: black은 specular/diffuse 구분이 의미 없음
     (specular는 본질적으로 밝은 영역). white만 specular와 구별하기 위해
     "diffuse" 접두 사용.
+
+    Percentile 0.1 (Photoshop Auto Tone 표준): "면적 있는 가장 어두운 영역".
+    color_analysis._TONE_PERCENTILES와 동일 정의 — BG/FG/anchor 추정 모두
+    같은 black 기준. 4K BG (8M 픽셀)에서 8000 픽셀 표본이라 통계 안정.
 
     margin 없는 이유 (cast_match v2 §2): black에서는 white의 specular/clip
     회피 같은 정당화가 약함. 0 floor void는 sRGB에서 흔치 않고, 흔치 않은
@@ -133,10 +137,12 @@ def estimate_bg_black(
     Returns:
         (L_black, a_at_black, b_at_black). a/b는 진단용.
     """
-    pct = 1.0
+    pct = 0.1
     L_black = float(np.percentile(L, pct))
 
-    # near_black 영역 (a/b 측정용): 1~3 percentile 좁은 window
+    # near_black 영역 (a/b 측정용): anchor 위쪽 좁은 window.
+    # anchor가 0.1 percentile이지만 a/b 평균은 0.5~3 percentile에서 안정적
+    # (단일 표본은 noisy). anchor와 사용 영역 분리는 의도된 설계.
     pct_lo = 0.5
     pct_hi = 3.0
     near_black = (L >= np.percentile(L, pct_lo)) & (L <= np.percentile(L, pct_hi))

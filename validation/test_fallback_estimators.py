@@ -196,41 +196,44 @@ def test_estimate_white_fallback_when_no_achromatic():
 # ---------------------------------------------------------------------------
 
 
-def test_estimate_black_uses_1st_percentile():
-    """estimate_bg_black의 L_black은 1st percentile과 일치 (margin 없음)."""
+def test_estimate_black_uses_0p1_percentile():
+    """estimate_bg_black의 L_black은 0.1 percentile과 일치 (margin 없음).
+
+    Photoshop Auto Tone 표준. color_analysis._TONE_PERCENTILES와 동일 정의.
+    """
     rng = np.random.default_rng(0)
     L = rng.uniform(0.1, 0.9, size=(256, 256)).astype(np.float32)
     a = np.zeros_like(L)
     b = np.zeros_like(L)
     L_black, _, _ = estimate_bg_black(L, a, b)
-    assert abs(L_black - float(np.percentile(L, 1.0))) < 1e-6
+    assert abs(L_black - float(np.percentile(L, 0.1))) < 1e-6
 
 
 def test_estimate_black_no_margin_for_void_bg():
-    """0 floor void 있어도 1st percentile 그대로 사용 (margin 없음).
+    """0 floor void 있어도 0.1 percentile 그대로 사용 (margin 없음).
 
     v1에서는 floor_ratio 비례 percentile lift로 0.30 floor면 pct=10까지 올라가
-    L_black이 floor 영역에 머물렀음. v2는 margin 폐지 → 1st percentile 직접.
+    L_black이 floor 영역에 머물렀음. cast_match v2는 margin 폐지 → 직접 percentile.
     """
     L, a, b = _two_region_bg(
         region1_L=0.01, region1_a=0.0, region1_b=0.0, region1_ratio=0.30,  # floor
         region2_L=0.40, region2_a=0.0, region2_b=0.0,
     )
     L_black, _, _ = estimate_bg_black(L, a, b)
-    # 30%가 floor 0.01 → 1st percentile = 0.01
-    assert abs(L_black - float(np.percentile(L, 1.0))) < 1e-6
+    # 30%가 floor 0.01 → 0.1 percentile = 0.01
+    assert abs(L_black - float(np.percentile(L, 0.1))) < 1e-6
 
 
 def test_estimate_black_with_no_void():
-    """floor=0 영역 0%: 1st percentile 직접 사용."""
+    """floor=0 영역 0%: 0.1 percentile 직접 사용."""
     rng = np.random.default_rng(0)
     L = rng.uniform(0.05, 0.95, size=(200, 200)).astype(np.float32)
     a = np.zeros_like(L)
     b = np.zeros_like(L)
     L_black, _, _ = estimate_bg_black(L, a, b)
-    # uniform [0.05, 0.95]의 1st percentile ≈ 0.059
-    assert 0.04 < L_black < 0.10
-    assert abs(L_black - float(np.percentile(L, 1.0))) < 1e-6
+    # uniform [0.05, 0.95]의 0.1 percentile ≈ 0.0509 (1 percentile은 ≈ 0.059)
+    assert 0.04 < L_black < 0.07
+    assert abs(L_black - float(np.percentile(L, 0.1))) < 1e-6
 
 
 # ---------------------------------------------------------------------------

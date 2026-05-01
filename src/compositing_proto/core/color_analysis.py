@@ -63,11 +63,11 @@ class BgColorAnalysis:
     cast_confidence: float  # 0~1, 활성 cue 간 일치도
 
     # Tone anchor 5-point (Oklab L 단위)
-    L_black: float      # p1  — 진짜 black (outlier 제외)
-    L_shadow: float     # p20 — shadow anchor (filmic toe 영역)
-    L_mid: float        # p50 — mid anchor
-    L_highlight: float  # p80 — highlight anchor (filmic shoulder 영역)
-    L_white: float      # p99 — 진짜 white (outlier 제외)
+    L_black: float      # p0.1 — 진짜 black (Photoshop Auto Tone 표준)
+    L_shadow: float     # p20  — shadow anchor (filmic toe 영역)
+    L_mid: float        # p50  — mid anchor
+    L_highlight: float  # p80  — highlight anchor (filmic shoulder 영역)
+    L_white: float      # p99  — 진짜 white (outlier 제외)
 
     # Chroma 분산 (Oklab a, b 분산의 합)
     # 단색 BG ≈ 0, 다양한 색조 BG는 큼.
@@ -106,7 +106,7 @@ class FgColorAnalysis:
     tone_match의 source anchor. BG와 대칭 5-point.
     """
 
-    L_black: float      # p1
+    L_black: float      # p0.1 — Photoshop Auto Tone 표준 (BG와 동일)
     L_shadow: float     # p20
     L_mid: float        # p50
     L_highlight: float  # p80
@@ -123,11 +123,13 @@ class FgColorAnalysis:
 _FG_ALPHA_THRESHOLD = 0.5
 
 # Tone anchor percentile (BG/FG 공통)
-# p1/p99: outlier (센서 노이즈, hot pixel) 제외한 진짜 dynamic range
+# p0.1: 진짜 black (Photoshop Auto Tone 산업 표준 — 면적 있는 가장 어두운
+#       영역). p1보다 outlier에 더 민감하지만 4K에서는 8천 픽셀로 안정.
+# p99: 진짜 white (BG는 estimate_bg_diffuse_white로 별도 추정, FG는 그대로 사용)
 # p20/p80: shadow/highlight anchor — 18% gray 측광 표준 근처
 #          (Photoshop quartile 25/75 대안, 양 끝 anchor와 거리 균등)
 # p50: mid
-_TONE_PERCENTILES = (1, 20, 50, 80, 99)
+_TONE_PERCENTILES = (0.1, 20, 50, 80, 99)
 
 # Cue 1: Gray-world cue의 base weight. Bright/Dominant과 합산.
 _GRAY_WORLD_WEIGHT = 0.5
