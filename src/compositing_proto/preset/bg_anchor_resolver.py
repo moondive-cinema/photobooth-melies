@@ -13,7 +13,7 @@ from compositing_proto.core.anchor_match import BgAnchors
 from compositing_proto.core.color_analysis import BgColorAnalysis
 from compositing_proto.preset.anchor_preset import load_bg_preset
 from compositing_proto.preset.fallback_estimators import (
-    estimate_bg_diffuse_black,
+    estimate_bg_black,
     estimate_bg_diffuse_white,
 )
 
@@ -61,7 +61,7 @@ def resolve_bg_anchors(
         L_black = preset.anchors.black.L
         black_source = "labeled"
     else:
-        L_black, _, _ = estimate_bg_diffuse_black(L, a, b)
+        L_black, _, _ = estimate_bg_black(L, a, b)
         black_source = "estimated"
 
     # Mid: 항상 percentile (라벨 시 활용은 향후)

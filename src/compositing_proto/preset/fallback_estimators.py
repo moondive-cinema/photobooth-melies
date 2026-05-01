@@ -111,17 +111,21 @@ def estimate_bg_diffuse_white(
     return L_white, a_at, b_at
 
 
-def estimate_bg_diffuse_black(
+def estimate_bg_black(
     L: np.ndarray,
     a: np.ndarray,
     b: np.ndarray,
 ) -> tuple[float, float, float]:
-    """BG에서 디퓨즈 블랙 추정. 1st percentile 직접 사용.
+    """BG에서 black anchor 추정. 1st percentile 직접 사용.
 
-    margin 없는 이유 (v2 §2): black에서는 white의 specular/clip 회피 같은
-    정당화가 약함. 0 floor void는 sRGB에서 흔치 않고, 흔치 않은 영역을
-    위해 모든 BG에 over-lift 적용은 잘못된 trade. v4 fallback 첫 검증 결과
-    모든 BG에서 black이 +0.03~+0.12 lift된 회귀 데이터 기반.
+    이름에 "diffuse" 없는 이유: black은 specular/diffuse 구분이 의미 없음
+    (specular는 본질적으로 밝은 영역). white만 specular와 구별하기 위해
+    "diffuse" 접두 사용.
+
+    margin 없는 이유 (cast_match v2 §2): black에서는 white의 specular/clip
+    회피 같은 정당화가 약함. 0 floor void는 sRGB에서 흔치 않고, 흔치 않은
+    영역을 위해 모든 BG에 over-lift 적용은 잘못된 trade. v4 fallback 첫 검증
+    결과 모든 BG에서 black이 +0.03~+0.12 lift된 회귀 데이터 기반.
 
     Args:
         L, a, b: BG Oklab 채널 (각각 H×W).

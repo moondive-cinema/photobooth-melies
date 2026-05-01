@@ -9,7 +9,7 @@ from compositing_proto.preset.fallback_estimators import (
     ACHROMATIC_C_THRESHOLD,
     CLIP_CEILING,
     FALLBACK_PERCENTILE_FLOOR,
-    estimate_bg_diffuse_black,
+    estimate_bg_black,
     estimate_bg_diffuse_white,
 )
 
@@ -197,12 +197,12 @@ def test_estimate_white_fallback_when_no_achromatic():
 
 
 def test_estimate_black_uses_1st_percentile():
-    """estimate_bg_diffuse_black의 L_black은 1st percentile과 일치 (margin 없음)."""
+    """estimate_bg_black의 L_black은 1st percentile과 일치 (margin 없음)."""
     rng = np.random.default_rng(0)
     L = rng.uniform(0.1, 0.9, size=(256, 256)).astype(np.float32)
     a = np.zeros_like(L)
     b = np.zeros_like(L)
-    L_black, _, _ = estimate_bg_diffuse_black(L, a, b)
+    L_black, _, _ = estimate_bg_black(L, a, b)
     assert abs(L_black - float(np.percentile(L, 1.0))) < 1e-6
 
 
@@ -216,7 +216,7 @@ def test_estimate_black_no_margin_for_void_bg():
         region1_L=0.01, region1_a=0.0, region1_b=0.0, region1_ratio=0.30,  # floor
         region2_L=0.40, region2_a=0.0, region2_b=0.0,
     )
-    L_black, _, _ = estimate_bg_diffuse_black(L, a, b)
+    L_black, _, _ = estimate_bg_black(L, a, b)
     # 30%가 floor 0.01 → 1st percentile = 0.01
     assert abs(L_black - float(np.percentile(L, 1.0))) < 1e-6
 
@@ -227,7 +227,7 @@ def test_estimate_black_with_no_void():
     L = rng.uniform(0.05, 0.95, size=(200, 200)).astype(np.float32)
     a = np.zeros_like(L)
     b = np.zeros_like(L)
-    L_black, _, _ = estimate_bg_diffuse_black(L, a, b)
+    L_black, _, _ = estimate_bg_black(L, a, b)
     # uniform [0.05, 0.95]의 1st percentile ≈ 0.059
     assert 0.04 < L_black < 0.10
     assert abs(L_black - float(np.percentile(L, 1.0))) < 1e-6

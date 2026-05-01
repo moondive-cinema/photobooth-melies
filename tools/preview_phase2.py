@@ -98,7 +98,7 @@ class CompositeDiag:
     bg_white_pct: float             # BgColorAnalysis.L_white (raw 99th)
     bg_black_pct: float             # BgColorAnalysis.L_black (raw 1st)
     bg_white_diffuse: float         # bg_anchors.L_white (labeled or estimated)
-    bg_black_diffuse: float         # bg_anchors.L_black
+    bg_black: float                 # bg_anchors.L_black (no specular/diffuse distinction for black)
     bg_white_source: str            # "labeled" | "estimated" | "degenerate_fallback"
     bg_black_source: str
 
@@ -347,7 +347,7 @@ def _composite(
         bg_white_pct=bg_an.L_white,
         bg_black_pct=bg_an.L_black,
         bg_white_diffuse=bg_anchors.L_white,
-        bg_black_diffuse=bg_anchors.L_black,
+        bg_black=bg_anchors.L_black,
         bg_white_source=bg_anchors.white_source,
         bg_black_source=bg_anchors.black_source,
         match_white=anchor_preset.match_white,
@@ -418,7 +418,7 @@ _CSV_HEADER = [
     "fg_L_mid", "fg_L_black", "fg_L_white",
     # BG anchor 진단 (percentile + diffuse + source)
     "bg_L_mid", "bg_white_pct", "bg_black_pct",
-    "bg_white_diffuse", "bg_black_diffuse",
+    "bg_white_diffuse", "bg_black",
     "bg_white_source", "bg_black_source",
     # anchor_match preset
     "match_white", "match_black", "match_mid",
@@ -461,7 +461,7 @@ def _csv_row(
         fg_stem, bg_stem, cfg.label,
         f6(diag.fg_L_mid), f6(diag.fg_L_black), f6(diag.fg_L_white),
         f6(diag.bg_L_mid), f6(diag.bg_white_pct), f6(diag.bg_black_pct),
-        f6(diag.bg_white_diffuse), f6(diag.bg_black_diffuse),
+        f6(diag.bg_white_diffuse), f6(diag.bg_black),
         diag.bg_white_source, diag.bg_black_source,
         f6(diag.match_white), f6(diag.match_black), f6(diag.match_mid),
         f6(diag.target_white), f6(diag.target_black),
