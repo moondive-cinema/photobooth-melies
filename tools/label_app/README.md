@@ -10,42 +10,43 @@
 
 ## 실행 방법
 
-### 1. 의존성 설치 (최초 1회)
+### 의존성 설치 (최초 1회)
 
 ```bash
 # Backend (FastAPI)
 uv sync --extra dev
 
 # Frontend (Vite + React)
-cd tools/label_app/frontend
-npm install
-cd -
+cd tools/label_app/frontend && npm install
 ```
 
-### 2. Backend 시작 (별도 터미널)
+### 통합 모드 (라벨링 사용 — 단일 명령) ⭐ 추천
 
 ```bash
+# 1) 한 번만 빌드
+cd tools/label_app/frontend && npm run build && cd -
+
+# 2) 단일 서버 실행
 uv run python tools/label_app/server.py
 ```
 
-기본 포트 **5556**. preview_phase2의 5555와 분리.
+브라우저: **http://localhost:5556**
 
-검증:
-```bash
-curl http://localhost:5556/health
-# {"status":"ok","schema_version":"1.6.0"}
-```
+backend가 빌드된 frontend (`dist/`)를 정적 서빙. UI + API 동일 origin → CORS / 프록시 신경 X.
 
-### 3. Frontend 시작 (별도 터미널)
+### 개발 모드 (hot-reload — UI 코드 수정 시)
+
+두 개 터미널 필요:
 
 ```bash
-cd tools/label_app/frontend
-npm run dev
+# 터미널 1
+uv run python tools/label_app/server.py
+
+# 터미널 2
+cd tools/label_app/frontend && npm run dev
 ```
 
-기본 포트 **8080**. 브라우저: http://localhost:8080
-
-Vite proxy가 `/api/*` → `http://127.0.0.1:5556`으로 자동 라우팅. CORS 처리됨.
+브라우저: **http://localhost:8080** (Vite dev server). `/api/*`는 5556으로 자동 프록시.
 
 ---
 

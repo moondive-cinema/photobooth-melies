@@ -70,7 +70,7 @@ def _basic_preset_payload(bg_id: str = "test", bg_path: str = "test.jpg") -> dic
 
 
 def test_health(client):
-    resp = client.get("/health")
+    resp = client.get("/api/health")
     assert resp.status_code == 200
     body = resp.json()
     assert body["status"] == "ok"
@@ -89,7 +89,7 @@ def test_browse_returns_subdirs_and_images(client, tmp_path):
     (tmp_path / "notes.txt").write_text("ignored", encoding="utf-8")
     (tmp_path / ".hidden").touch()
 
-    resp = client.get("/browse", params={"path": str(tmp_path)})
+    resp = client.get("/api/browse", params={"path": str(tmp_path)})
     assert resp.status_code == 200
     body = resp.json()
     assert body["path"] == str(tmp_path.resolve())
@@ -101,7 +101,7 @@ def test_browse_returns_subdirs_and_images(client, tmp_path):
 
 
 def test_browse_404_on_missing_path(client):
-    resp = client.get("/browse", params={"path": "/nonexistent_xyz_qqq_path"})
+    resp = client.get("/api/browse", params={"path": "/nonexistent_xyz_qqq_path"})
     assert resp.status_code == 404
 
 
@@ -114,7 +114,7 @@ def test_list_bgs_no_label(client, tmp_path):
     _write_test_image(tmp_path / "alpha.jpg")
     _write_test_image(tmp_path / "beta.png")
 
-    resp = client.get("/list_bgs", params={"dir": str(tmp_path)})
+    resp = client.get("/api/list_bgs", params={"dir": str(tmp_path)})
     assert resp.status_code == 200
     body = resp.json()
     assert len(body["bgs"]) == 2
@@ -129,7 +129,7 @@ def test_list_bgs_with_label(client, tmp_path):
     label = img.with_suffix(".json")
     label.write_text(json.dumps(_basic_preset_payload(bg_id="alpha", bg_path=str(img))), encoding="utf-8")
 
-    resp = client.get("/list_bgs", params={"dir": str(tmp_path)})
+    resp = client.get("/api/list_bgs", params={"dir": str(tmp_path)})
     assert resp.status_code == 200
     bg = resp.json()["bgs"][0]
     assert bg["has_label"] is True
@@ -139,7 +139,7 @@ def test_list_bgs_with_label(client, tmp_path):
 
 
 def test_list_bgs_invalid_dir(client):
-    resp = client.get("/list_bgs", params={"dir": "/nonexistent_xyz_qqq"})
+    resp = client.get("/api/list_bgs", params={"dir": "/nonexistent_xyz_qqq"})
     assert resp.status_code == 400
 
 
@@ -150,13 +150,13 @@ def test_list_bgs_invalid_dir(client):
 
 def test_load_image_returns_bytes(client, tmp_path):
     img = _write_test_image(tmp_path / "alpha.jpg")
-    resp = client.get("/load_image", params={"path": str(img)})
+    resp = client.get("/api/load_image", params={"path": str(img)})
     assert resp.status_code == 200
     assert len(resp.content) > 0
 
 
 def test_load_image_404(client):
-    resp = client.get("/load_image", params={"path": "/nope.jpg"})
+    resp = client.get("/api/load_image", params={"path": "/nope.jpg"})
     assert resp.status_code == 404
 
 
@@ -166,7 +166,7 @@ def test_load_image_404(client):
 
 
 def test_load_preset_returns_null_when_missing(client, tmp_path):
-    resp = client.get("/load_preset", params={"path": str(tmp_path / "missing.json")})
+    resp = client.get("/api/load_preset", params={"path": str(tmp_path / "missing.json")})
     assert resp.status_code == 200
     assert resp.json()["preset"] is None
 
@@ -176,7 +176,7 @@ def test_load_preset_returns_payload(client, tmp_path):
     payload = _basic_preset_payload()
     p.write_text(json.dumps(payload), encoding="utf-8")
 
-    resp = client.get("/load_preset", params={"path": str(p)})
+    resp = client.get("/api/load_preset", params={"path": str(p)})
     assert resp.status_code == 200
     assert resp.json()["preset"]["schema_version"] == SCHEMA_VERSION
 
@@ -195,7 +195,7 @@ def test_measure_patches_circle_and_box(client, tmp_path):
             {"type": "box", "x": 30, "y": 30, "w": 40, "h": 40},
         ],
     }
-    resp = client.post("/measure_patches", json=body)
+    resp = client.post("/api/measure_patches", json=body)
     assert resp.status_code == 200
     out = resp.json()
     assert len(out["measurements"]) == 2
@@ -207,14 +207,14 @@ def test_measure_patches_circle_and_box(client, tmp_path):
 
 def test_measure_patches_image_not_found(client):
     body = {"image_path": "/nope.jpg", "patches": []}
-    resp = client.post("/measure_patches", json=body)
+    resp = client.post("/api/measure_patches", json=body)
     assert resp.status_code == 404
 
 
 def test_measure_patches_empty_returns_zero_aggregate(client, tmp_path):
     img = _write_test_image(tmp_path / "f.jpg")
     body = {"image_path": str(img), "patches": []}
-    resp = client.post("/measure_patches", json=body)
+    resp = client.post("/api/measure_patches", json=body)
     assert resp.status_code == 200
     out = resp.json()
     assert out["measurements"] == []
@@ -232,7 +232,7 @@ def test_save_preset_writes_json(client, tmp_path):
         "label_path": str(label_path),
         "preset": _basic_preset_payload(),
     }
-    resp = client.post("/save_preset", json=body)
+    resp = client.post("/api/save_preset", json=body)
     assert resp.status_code == 200
     assert label_path.exists()
     saved = json.loads(label_path.read_text(encoding="utf-8"))
@@ -244,7 +244,7 @@ def test_save_preset_rejects_invalid_schema(client, tmp_path):
     bad_payload = _basic_preset_payload()
     bad_payload["schema_version"] = "0.1.0"  # 비호환
     body = {"label_path": str(label_path), "preset": bad_payload}
-    resp = client.post("/save_preset", json=body)
+    resp = client.post("/api/save_preset", json=body)
     assert resp.status_code == 400
 
 
@@ -253,7 +253,7 @@ def test_save_preset_missing_parent_dir(client):
         "label_path": "/nonexistent_xyz/alpha.json",
         "preset": _basic_preset_payload(),
     }
-    resp = client.post("/save_preset", json=body)
+    resp = client.post("/api/save_preset", json=body)
     assert resp.status_code == 400
 
 
@@ -264,7 +264,7 @@ def test_save_preset_missing_parent_dir(client):
 
 def test_histogram_basic(client, tmp_path):
     img = _write_test_image(tmp_path / "h.jpg")
-    resp = client.get("/histogram", params={"path": str(img)})
+    resp = client.get("/api/histogram", params={"path": str(img)})
     assert resp.status_code == 200
     body = resp.json()
     assert body["bins"] == 256
@@ -275,5 +275,5 @@ def test_histogram_basic(client, tmp_path):
 
 
 def test_histogram_404(client):
-    resp = client.get("/histogram", params={"path": "/nope.jpg"})
+    resp = client.get("/api/histogram", params={"path": "/nope.jpg"})
     assert resp.status_code == 404

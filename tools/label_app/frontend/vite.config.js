@@ -12,7 +12,8 @@ export default defineConfig({
       "/api": {
         target: BACKEND,
         changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/api/, ""),
+        // backend가 /api prefix를 직접 수용 → rewrite 없이 그대로 통과.
+        // 통합 모드 (npm run build → backend serves)와 동일 경로 유지.
       },
     },
   },
