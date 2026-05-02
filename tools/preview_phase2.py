@@ -518,6 +518,24 @@ def _process(args: argparse.Namespace) -> int:
 
     bg_paths = _enumerate_images(bg_dir)
     fg_paths = _enumerate_images(fg_dir)
+
+    bg_filter = (args.bg_filter or "").lower().strip()
+    fg_filter = (args.fg_filter or "").lower().strip()
+    if bg_filter:
+        before = len(bg_paths)
+        bg_paths = [p for p in bg_paths if bg_filter in p.name.lower()]
+        print(f"BG filter '{args.bg_filter}': {len(bg_paths)}/{before} matched")
+        if not bg_paths:
+            print(f"ERROR: --bg-filter {args.bg_filter!r} matched 0 BGs in {bg_dir}")
+            return 2
+    if fg_filter:
+        before = len(fg_paths)
+        fg_paths = [p for p in fg_paths if fg_filter in p.name.lower()]
+        print(f"FG filter '{args.fg_filter}': {len(fg_paths)}/{before} matched")
+        if not fg_paths:
+            print(f"ERROR: --fg-filter {args.fg_filter!r} matched 0 FGs in {fg_dir}")
+            return 2
+
     print(f"BGs: {len(bg_paths)}  FGs: {len(fg_paths)}")
     if not bg_paths or not fg_paths:
         print("Nothing to process (empty BG or FG directory).")
@@ -773,6 +791,19 @@ def main() -> int:
         type=int,
         default=2048,
         help="BiRefNet 추론 해상도 (default 2048)",
+    )
+    p.add_argument(
+        "--bg-filter",
+        type=str,
+        default=None,
+        help="BG 파일명 substring 필터 (대소문자 무시). 예: 'dining' → "
+        "'modern-dining-room-...' 매칭. 미지정 시 전체 BG 처리.",
+    )
+    p.add_argument(
+        "--fg-filter",
+        type=str,
+        default=None,
+        help="FG 파일명 substring 필터 (대소문자 무시). 미지정 시 전체 FG 처리.",
     )
     args = p.parse_args()
     return _process(args)
