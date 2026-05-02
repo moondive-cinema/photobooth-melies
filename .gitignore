@@ -47,6 +47,7 @@ models/
 
 # Archive
 _archive/
+docs/
 
 # Temp files
 data/bg_candidates/

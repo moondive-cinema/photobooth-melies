@@ -155,24 +155,24 @@ def test_bg_tone_anchors_monotonic():
 
 
 def test_bg_tone_anchors_capture_true_dynamic_range():
-    """Gradient BG p1/p99 anchor가 진짜 양 끝 dynamic range 잡음.
+    """Gradient BG p0.1/p99 anchor가 진짜 양 끝 dynamic range 잡음.
 
-    이전 p10/p90은 양 끝의 10%를 버려서 dynamic range 압축됨 → 5-point는 p1/p99.
-    Oklab L은 perceptually uniform이라 sRGB 어두운 영역이 더 펼쳐짐
-    (sRGB 0.01 ≈ Oklab L 0.09).
+    이전 p10/p90은 양 끝의 10%를 버려서 dynamic range 압축됨 → 5-point는 p0.1/p99
+    (Photoshop Auto Tone 표준). Oklab L은 perceptually uniform이라 sRGB 어두운
+    영역이 더 펼쳐짐 (sRGB 0.001 ≈ Oklab L 0.04).
     """
     bg = np.zeros((1000, 1000, 3), dtype=np.float32)
     grad = np.linspace(0.0, 1.0, 1000, dtype=np.float32)[:, None]
     bg[..., 0] = bg[..., 1] = bg[..., 2] = grad
     r = analyze_bg(bg)
 
-    # p1은 sRGB 양 끝 1% 영역 → Oklab L 약 0.10 정도 (perceptual 곡선)
+    # p0.1은 sRGB 양 끝 0.1% 영역 → Oklab L 매우 낮음 (perceptual 곡선)
     # p99는 sRGB 99% → Oklab L 0.99 (highlight는 비교적 선형)
     assert r.L_black < 0.12  # 거의 진짜 black 잡음
     assert r.L_white > 0.95  # 거의 진짜 white 잡음
 
     # 핵심: 이전 p10/p90 대비 양 끝 dynamic range가 더 넓어졌는지 검증
-    # p10이었다면 L_black ≈ 0.30 정도, p1은 0.12 이하여야 의미 있음
+    # p10이었다면 L_black ≈ 0.30 정도, p0.1은 0.12 이하여야 의미 있음
     assert r.L_black < 0.20  # 이전 p10보다 명확히 어두움
 
 
