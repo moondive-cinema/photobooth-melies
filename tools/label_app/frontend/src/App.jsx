@@ -3,12 +3,14 @@ import Canvas from "./components/Canvas.jsx";
 import Toolbar from "./components/Toolbar.jsx";
 import LeftPanel from "./components/LeftPanel.jsx";
 import RightPanel from "./components/RightPanel.jsx";
+import { Modal } from "./components/ui.jsx";
 import {
-  BG_PRIMARY,
+  BG_PRIMARY, ERROR, SUCCESS, TEXT_LIGHT, BG_PANEL,
   PATCH_RADIUS_DEFAULT, PATCH_RADIUS_MIN, PATCH_RADIUS_MAX,
   SCHEMA_VERSION,
   LS_BG_FOLDER, LS_PATCH_RADIUS, LS_PATCH_MODE,
 } from "./utils/constants.js";
+import { validateAnchor, aggregateValidationKind } from "./utils/validation.js";
 import * as api from "./utils/api.js";
 
 const ANCHOR_KEYS = ["white", "black", "mid_gray"];
@@ -246,9 +248,17 @@ export default function App() {
     mid_gray: aggregates.mid_gray?.L ?? null,
   }), [aggregates]);
 
-  // ── Save (placeholder for Commit 5) ──────────────────────────────────
+  // ── Save (with validation confirm + toast feedback) ──────────────────
   const [saving, setSaving] = useState(false);
-  const handleSave = useCallback(async () => {
+  const [saveConfirm, setSaveConfirm] = useState(null);  // {warnings: [...]} | null
+  const [toast, setToast] = useState(null);  // {kind: "ok"|"err", text}
+
+  const showToast = useCallback((kind, text) => {
+    setToast({ kind, text });
+    setTimeout(() => setToast(null), 2500);
+  }, []);
+
+  const performSave = useCallback(async () => {
     if (!currentBg || !presetJson) return;
     setSaving(true);
     try {
@@ -259,12 +269,58 @@ export default function App() {
       const sameIdx = res.bgs.findIndex((b) => b.path === currentBg.path);
       setBgList(res.bgs);
       if (sameIdx >= 0) setCurrentIndex(sameIdx);
+      showToast("ok", `Saved: ${currentBg.filename}`);
     } catch (e) {
-      alert(`Save failed: ${e.message}`);
+      showToast("err", `Save failed: ${e.message}`);
     } finally {
       setSaving(false);
+      setSaveConfirm(null);
     }
-  }, [currentBg, presetJson, bgFolder]);
+  }, [currentBg, presetJson, bgFolder, showToast]);
+
+  const handleSave = useCallback(() => {
+    if (!currentBg || !presetJson) return;
+
+    // 라벨이 하나도 없으면 막음
+    const hasAny = ANCHOR_KEYS.some((a) => (patches[a]?.length || 0) > 0);
+    if (!hasAny) {
+      showToast("err", "No patches to save. Add at least one anchor.");
+      return;
+    }
+
+    // validation warning 수집
+    const warnings = [];
+    for (const a of ANCHOR_KEYS) {
+      if (!patches[a] || patches[a].length === 0) continue;
+      const rules = validateAnchor(a, aggregates[a], measurements[a]);
+      const kind = aggregateValidationKind(rules);
+      if (kind === "warn" || kind === "fail") {
+        for (const r of rules) {
+          if (r.kind === "warn" || r.kind === "fail") {
+            warnings.push({ anchor: a, ...r });
+          }
+        }
+      }
+    }
+
+    if (warnings.length > 0) {
+      setSaveConfirm({ warnings });
+    } else {
+      performSave();
+    }
+  }, [currentBg, presetJson, patches, aggregates, measurements, performSave, showToast]);
+
+  // beforeunload warning
+  useEffect(() => {
+    function onBeforeUnload(e) {
+      if (dirty) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    }
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [dirty]);
 
   // ── Keyboard shortcuts ────────────────────────────────────────────────
   useEffect(() => {
@@ -383,6 +439,51 @@ export default function App() {
           jsonPreview={presetJson}
         />
       </div>
+
+      {/* Save confirm dialog (validation warnings) */}
+      <Modal
+        open={saveConfirm != null}
+        onClose={() => setSaveConfirm(null)}
+        title="Save with warnings?"
+        onConfirm={performSave}
+        confirmLabel="Save anyway"
+      >
+        <div style={{ marginBottom: 8 }}>
+          {(saveConfirm?.warnings.length || 0)} validation warning(s) detected:
+        </div>
+        <ul style={{ margin: 0, paddingLeft: 18, fontSize: 11 }}>
+          {saveConfirm?.warnings.map((w, i) => (
+            <li key={i} style={{ marginBottom: 2 }}>
+              <strong>{w.anchor.toUpperCase()}</strong> {w.label}: {w.value} — {w.message}
+            </li>
+          ))}
+        </ul>
+      </Modal>
+
+      {/* Toast */}
+      {toast && (
+        <div style={{
+          position: "fixed",
+          bottom: 20,
+          left: "50%",
+          transform: "translateX(-50%)",
+          background: BG_PANEL,
+          color: TEXT_LIGHT,
+          padding: "8px 14px",
+          border: `1px solid ${toast.kind === "ok" ? SUCCESS : ERROR}`,
+          fontSize: 11,
+          fontFamily: "system-ui, sans-serif",
+          zIndex: 3000,
+        }}>
+          <span style={{
+            color: toast.kind === "ok" ? SUCCESS : ERROR,
+            marginRight: 6,
+          }}>
+            {toast.kind === "ok" ? "✓" : "✗"}
+          </span>
+          {toast.text}
+        </div>
+      )}
     </div>
   );
 }
