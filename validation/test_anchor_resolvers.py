@@ -300,13 +300,111 @@ def test_load_preset_box_requires_w_h(tmp_path):
         load_bg_preset(preset_path)
 
 
-def test_load_preset_labeled_at_optional(tmp_path):
-    """labeled_at 누락 허용 (legacy 라벨용)."""
+def test_load_preset_verified_at_optional(tmp_path):
+    """verified_at 누락 허용 + labeled_at 입력 시 silent backward compat."""
     preset_path = _write_preset(
         tmp_path,
-        white=_basic_white_anchor(),
-        black=_basic_black_anchor(),  # labeled_at 누락된 entry
+        white=_basic_white_anchor(),  # labeled_at: "2026-04-30T18:00:00Z"
+        black=_basic_black_anchor(),  # 시간 필드 누락
     )
     preset = load_bg_preset(preset_path)
     assert preset is not None
-    assert preset.anchors.black.labeled_at is None
+    # legacy labeled_at → verified_at 자동 매핑
+    assert preset.anchors.white.verified_at == "2026-04-30T18:00:00Z"
+    # 시간 필드 누락 케이스
+    assert preset.anchors.black.verified_at is None
+
+
+def test_load_preset_v17_fields_default(tmp_path):
+    """v1.6 라벨에서 source/confidence/predicted_at default 채움."""
+    preset_path = _write_preset(
+        tmp_path,
+        white=_basic_white_anchor(),
+        black=_basic_black_anchor(),
+    )
+    preset = load_bg_preset(preset_path)
+    assert preset is not None
+    assert preset.anchors.white.source == "manual"
+    assert preset.anchors.white.confidence is None
+    assert preset.anchors.white.predicted_at is None
+
+
+def test_load_preset_rejects_unknown_source(tmp_path):
+    """source enum 검증."""
+    bad_white = {
+        "patches": [{"type": "circle", "x": 0, "y": 0, "r": 30}],
+        "L": 0.8, "C": 0.0, "a": 0.0, "b": 0.0,
+        "L_std_across_patches": 0.0,
+        "source": "unsupervised",
+    }
+    preset_path = _write_preset(tmp_path, white=bad_white)
+    with pytest.raises(BgPresetLoadError, match="source"):
+        load_bg_preset(preset_path)
+
+
+def test_load_preset_mid_gray_optional(tmp_path):
+    """mid_gray 필드 — 누락 시 None, 있으면 파싱."""
+    preset_path = _write_preset(
+        tmp_path,
+        white=_basic_white_anchor(),
+        black=_basic_black_anchor(),
+    )
+    preset = load_bg_preset(preset_path)
+    assert preset is not None
+    assert preset.anchors.mid_gray is None
+
+
+def test_load_preset_mid_gray_parsed_when_present(tmp_path):
+    """mid_gray 필드가 있으면 정상 파싱."""
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "bg_id": "test_bg",
+        "bg_path": "data/bg/test.jpg",
+        "anchors": {
+            "white": _basic_white_anchor(),
+            "black": _basic_black_anchor(),
+            "mid_gray": {
+                "patches": [{"type": "circle", "x": 200, "y": 200, "r": 25}],
+                "L": 0.5, "C": 0.005, "a": 0.001, "b": -0.002,
+                "L_std_across_patches": 0.012,
+                "source": "manual",
+                "verified_at": "2026-05-02T10:00:00Z",
+            },
+        },
+        "context": None,
+        "composition": None,
+    }
+    p = tmp_path / "preset.json"
+    p.write_text(json.dumps(payload), encoding="utf-8")
+    preset = load_bg_preset(p)
+    assert preset is not None
+    assert preset.anchors.mid_gray is not None
+    assert preset.anchors.mid_gray.L == 0.5
+    assert preset.anchors.mid_gray.verified_at == "2026-05-02T10:00:00Z"
+
+
+def test_bg_resolver_ignores_mid_gray(tmp_path):
+    """mid_gray가 라벨링되어도 v1.6 resolver는 무시 (L_mid는 percentile 사용)."""
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "bg_id": "test_bg",
+        "bg_path": "data/bg/test.jpg",
+        "anchors": {
+            "white": _basic_white_anchor(L=0.85),
+            "black": _basic_black_anchor(L=0.12),
+            "mid_gray": {
+                "patches": [{"type": "circle", "x": 0, "y": 0, "r": 30}],
+                "L": 0.42, "C": 0.0, "a": 0.0, "b": 0.0,
+                "L_std_across_patches": 0.0,
+            },
+        },
+        "context": None, "composition": None,
+    }
+    p = tmp_path / "preset.json"
+    p.write_text(json.dumps(payload), encoding="utf-8")
+
+    bg_oklab = _make_bg_oklab()
+    bg_an = _make_bg_an(L_mid=0.50)
+    anchors = resolve_bg_anchors(bg_oklab, bg_an, preset_path=p)
+    # mid_gray=0.42 무시, percentile 0.50 사용
+    assert anchors.L_mid == 0.50

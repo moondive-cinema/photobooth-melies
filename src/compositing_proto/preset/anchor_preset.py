@@ -1,6 +1,14 @@
 """anchor_preset.py — BG anchor preset JSON 스키마 + loader.
 
-라벨링 앱 (별도 spec)이 출력하는 contract. v1.6.0 schema.
+라벨링 앱이 출력하는 contract. v1.6.0 schema (v1.7 DL 호환 구조).
+
+Schema notes (v4 → v1.6):
+- AnchorEntry에 source/confidence/predicted_at/verified_at 4개 필드 추가
+  (모두 v1.7 DL 예측 + 검수 워크플로 호환용. v1.6에서는 source="manual",
+  나머지는 None).
+- labeled_at → verified_at 리네임. loader는 둘 다 허용 (silent backward compat).
+- BgPresetAnchors에 mid_gray 필드 추가 (optional, default None).
+  v1.6 알고리즘은 무시. 향후 키커브 분석/density 모드에서 활용 가능.
 """
 
 from __future__ import annotations
@@ -22,6 +30,7 @@ class AnchorPatch:
     """단일 patch 좌표 (재계산 가능성 확보용).
 
     type="circle"이면 (x, y, r), type="box"이면 (x, y, w, h) 사용.
+    좌표는 원본 이미지 픽셀 단위.
     """
 
     type: str
@@ -34,7 +43,11 @@ class AnchorPatch:
 
 @dataclass(frozen=True)
 class AnchorEntry:
-    """단일 anchor (white 또는 black)의 라벨 결과."""
+    """단일 anchor (white / black / mid_gray)의 라벨 결과.
+
+    v1.7 호환 필드 (source/confidence/predicted_at/verified_at) 포함.
+    v1.6에서는 source="manual", 나머지는 None.
+    """
 
     patches: list[AnchorPatch]
     L: float
@@ -42,15 +55,23 @@ class AnchorEntry:
     a: float
     b: float
     L_std_across_patches: float
-    labeled_at: str | None = None  # ISO 8601, optional (legacy 라벨용)
+    source: str = "manual"
+    confidence: float | None = None
+    predicted_at: str | None = None
+    verified_at: str | None = None
 
 
 @dataclass(frozen=True)
 class BgPresetAnchors:
-    """BG의 white/black anchor entries."""
+    """BG의 anchor entries.
+
+    mid_gray는 v1.6에서는 모든 알고리즘이 무시 (default None). 향후 활용용
+    데이터 수집 슬롯.
+    """
 
     white: AnchorEntry | None = None
     black: AnchorEntry | None = None
+    mid_gray: AnchorEntry | None = None
 
 
 @dataclass(frozen=True)
@@ -74,20 +95,11 @@ class BgPresetLoadError(ValueError):
     """Preset 파싱/검증 실패."""
 
 
+_VALID_SOURCES = ("manual", "dl_predicted", "dl_verified", "dl_modified")
+
+
 def load_bg_preset(path: Path) -> BgPreset | None:
-    """BG preset JSON 로드. 파일 없으면 None.
-
-    Schema validation: schema_version 호환성, anchor 구조 검증.
-
-    Args:
-        path: JSON 파일 경로.
-
-    Returns:
-        BgPreset 또는 None (파일 없을 시).
-
-    Raises:
-        BgPresetLoadError: JSON 파싱 실패, schema 위배, 필수 필드 누락.
-    """
+    """BG preset JSON 로드. 파일 없으면 None."""
     if not path.exists():
         return None
 
@@ -118,6 +130,7 @@ def load_bg_preset(path: Path) -> BgPreset | None:
         anchors=BgPresetAnchors(
             white=_parse_anchor_entry(anchors_raw.get("white"), path, "white"),
             black=_parse_anchor_entry(anchors_raw.get("black"), path, "black"),
+            mid_gray=_parse_anchor_entry(anchors_raw.get("mid_gray"), path, "mid_gray"),
         ),
         context=raw.get("context"),
         composition=raw.get("composition"),
@@ -127,7 +140,7 @@ def load_bg_preset(path: Path) -> BgPreset | None:
 def _parse_anchor_entry(
     raw: dict | None, source: Path, label: str
 ) -> AnchorEntry | None:
-    """anchors.white / anchors.black 의 단일 entry 파싱."""
+    """anchors.{white|black|mid_gray} 단일 entry 파싱."""
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -147,6 +160,18 @@ def _parse_anchor_entry(
 
     patches = [_parse_patch(p, source, label, i) for i, p in enumerate(patches_raw)]
 
+    src_value = raw.get("source", "manual")
+    if src_value not in _VALID_SOURCES:
+        raise BgPresetLoadError(
+            f"anchors.{label!r}.source {src_value!r} invalid "
+            f"(expected one of {_VALID_SOURCES}) in {source}"
+        )
+
+    # labeled_at → verified_at backward compat (silent)
+    verified_at = raw.get("verified_at")
+    if verified_at is None:
+        verified_at = raw.get("labeled_at")
+
     return AnchorEntry(
         patches=patches,
         L=float(raw["L"]),
@@ -154,7 +179,10 @@ def _parse_anchor_entry(
         a=float(raw["a"]),
         b=float(raw["b"]),
         L_std_across_patches=float(raw.get("L_std_across_patches", 0.0)),
-        labeled_at=raw.get("labeled_at"),
+        source=src_value,
+        confidence=raw.get("confidence"),
+        predicted_at=raw.get("predicted_at"),
+        verified_at=verified_at,
     )
 
 
