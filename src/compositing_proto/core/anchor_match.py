@@ -97,8 +97,9 @@ class FgAnchors:
 class AnchorMatchPreset:
     """Anchor matching 프리셋.
 
-    Default 1.0 / 1.0 / 0.0 = 완전 anchor 매칭, mid는 직선.
-    BG 컨트라스트가 비정상적으로 좁을 때 (안개/저 컨트라스트 BG) 매칭 강도 낮춤.
+    Default 0.65 / 0.85 / 0.0 = partial anchor 매칭, mid는 직선.
+    Phase 2-A v4 검증에서 양 극단 (dining_room, backyard) ~50% 완화 효과 확인 →
+    false case 회피를 위해 partial blend가 1.0 완전 매칭보다 안전.
 
     Attributes:
         match_white: white anchor 매칭 강도. 0=FG 보존, 1=BG에 완전 매칭.
@@ -107,8 +108,8 @@ class AnchorMatchPreset:
             1=BG mid에 정확히 매칭. 검증 후 default 재고려 가능.
     """
 
-    match_white: float = 1.0
-    match_black: float = 1.0
+    match_white: float = 0.65
+    match_black: float = 0.85
     match_mid: float = 0.0
 
 

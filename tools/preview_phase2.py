@@ -746,14 +746,14 @@ def main() -> int:
     p.add_argument(
         "--match-white",
         type=float,
-        default=1.0,
-        help="AnchorMatchPreset.match_white (default 1.0)",
+        default=0.65,
+        help="AnchorMatchPreset.match_white (default 0.65)",
     )
     p.add_argument(
         "--match-black",
         type=float,
-        default=1.0,
-        help="AnchorMatchPreset.match_black (default 1.0)",
+        default=0.85,
+        help="AnchorMatchPreset.match_black (default 0.85)",
     )
     p.add_argument(
         "--match-mid",
