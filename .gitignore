@@ -53,3 +53,6 @@ docs/
 data/bg_candidates/
 data/fg_samples/
 data/test_outputs/
+# label_app frontend
+tools/label_app/frontend/node_modules/
+tools/label_app/frontend/dist/

@@ -1,0 +1,91 @@
+/* BG Anchor Labeler — design guideline §3 (dark, technical, dense) */
+
+* {
+  box-sizing: border-box;
+}
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background: #111;
+  color: #ddd;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 11px;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+button {
+  font-family: inherit;
+  font-size: inherit;
+  background: transparent;
+  color: inherit;
+  border: 1px solid #2a2a2a;
+  border-radius: 2px;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+button:hover {
+  background: #252525;
+}
+
+button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 3px;
+  background: #2a2a2a;
+  outline: none;
+  border-radius: 1px;
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 10px;
+  height: 10px;
+  background: #ff75A3;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+input[type="range"]::-moz-range-thumb {
+  width: 10px;
+  height: 10px;
+  background: #ff75A3;
+  border-radius: 50%;
+  cursor: pointer;
+  border: none;
+}
+
+input[type="text"] {
+  background: #161616;
+  border: 1px solid #2a2a2a;
+  color: #ddd;
+  padding: 4px 6px;
+  font-family: inherit;
+  font-size: inherit;
+  border-radius: 2px;
+}
+
+input[type="text"]:focus {
+  outline: none;
+  border-color: #ff75A3;
+}
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: #1a1a1a; }
+::-webkit-scrollbar-thumb { background: #333; border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: #444; }
+
+.sans { font-family: system-ui, sans-serif; }
+.mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; }
