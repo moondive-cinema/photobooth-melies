@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import {
   ANCHOR_COLORS, BG_PRIMARY, TEXT_LIGHT, TEXT_MUTED,
   ZOOM_MIN, ZOOM_MAX,
 } from "../utils/constants.js";
-import { pixelInfoFromRgb255, rgbToHex } from "../utils/colorUtils.js";
+import { pixelInfoFromRgb255, rgbToHex, srgbToOklab } from "../utils/colorUtils.js";
 
 /**
  * Canvas — 이미지 + patch overlay + 인터랙션.
@@ -49,9 +49,11 @@ export default function Canvas({
   const imgRef = useRef(null);
   const offCanvasRef = useRef(null);
   const overlayCanvasRef = useRef(null);
+  const overlayMaskCanvasRef = useRef(null);
 
   const [imageLoaded, setImageLoaded] = useState(false);
   const [containerSize, setContainerSize] = useState({ w: 0, h: 0 });
+  const [overlayMaskUrl, setOverlayMaskUrl] = useState(null);
 
   const [drag, setDrag] = useState(null);
   // drag state shapes:
@@ -299,6 +301,59 @@ export default function Canvas({
     if (hit) onRemovePatch(hit.anchor, hit.index);
   }
 
+  // ── Overlay mask (clipping / saturation) ─────────────────────────────
+  useEffect(() => {
+    if (!imageLoaded || !offCanvasRef.current) {
+      setOverlayMaskUrl(null);
+      return;
+    }
+    if (!overlays.clipping && !overlays.saturation) {
+      setOverlayMaskUrl(null);
+      return;
+    }
+
+    const handle = setTimeout(() => {
+      const off = offCanvasRef.current;
+      if (!off) return;
+      const W = off.canvas.width;
+      const H = off.canvas.height;
+      const src = off.ctx.getImageData(0, 0, W, H).data;
+
+      // 출력 mask canvas. 원본 해상도 유지.
+      const maskC = document.createElement("canvas");
+      maskC.width = W;
+      maskC.height = H;
+      const mctx = maskC.getContext("2d");
+      const mImg = mctx.createImageData(W, H);
+      const out = mImg.data;
+
+      const clipR = 255, clipG = 92, clipB = 92, clipA = 115;   // ~0.45 alpha
+      const satR = 217, satG = 70, satB = 239, satA = 90;       // ~0.35 alpha
+
+      for (let i = 0; i < W * H; i++) {
+        const o = i * 4;
+        const r = src[o] / 255, g = src[o + 1] / 255, b = src[o + 2] / 255;
+        // sRGB → Oklab on demand. Hot loop, but ~24M ops on a 6000x4000.
+        const [L, a, lb] = srgbToOklab(r, g, b);
+        if (overlays.clipping && L > 0.99) {
+          out[o] = clipR; out[o + 1] = clipG; out[o + 2] = clipB; out[o + 3] = clipA;
+          continue;
+        }
+        if (overlays.saturation) {
+          const C = Math.sqrt(a * a + lb * lb);
+          if (C > 0.05) {
+            out[o] = satR; out[o + 1] = satG; out[o + 2] = satB; out[o + 3] = satA;
+            continue;
+          }
+        }
+        out[o + 3] = 0;
+      }
+      mctx.putImageData(mImg, 0, 0);
+      setOverlayMaskUrl(maskC.toDataURL("image/png"));
+    }, 50);
+    return () => clearTimeout(handle);
+  }, [imageLoaded, overlays.clipping, overlays.saturation, imageUrl]);
+
   // ── Patch overlay rendering ────────────────────────────────────────────
 
   useEffect(() => {
@@ -460,9 +515,23 @@ export default function Canvas({
         />
       )}
 
-      {/* Optional overlays */}
-      {imageLoaded && overlays.clipping && (
-        <CssOverlay color="rgba(255, 92, 92, 0.45)" mode="clip" />
+      {/* Clipping/saturation mask overlay (computed once on toggle) */}
+      {imageLoaded && imgScreen && overlayMaskUrl && (overlays.clipping || overlays.saturation) && (
+        <img
+          src={overlayMaskUrl}
+          alt=""
+          draggable={false}
+          style={{
+            position: "absolute",
+            left: imgScreen.x - (imageWidth * zoom) / 2,
+            top: imgScreen.y - (imageHeight * zoom) / 2,
+            width: imageWidth * zoom,
+            height: imageHeight * zoom,
+            pointerEvents: "none",
+            mixBlendMode: "normal",
+            opacity: 1,
+          }}
+        />
       )}
 
       <canvas
@@ -518,7 +587,3 @@ if (typeof window !== "undefined") {
 }
 function e_alt_held() { return _altHeld; }
 
-// CssOverlay — visualize clipping/saturation areas without re-implementing
-// per-pixel blits. Currently a placeholder (full impl arrives in Commit 4
-// alongside RightPanel toggles, since it requires offscreen pixel scan).
-function CssOverlay() { return null; }
