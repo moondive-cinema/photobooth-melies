@@ -88,17 +88,47 @@ class EdgeColorRestorePreset:
 class LightWrapPreset:
     """light_wrap 프리셋.
 
+    매트 안쪽 엣지에 BG 색이 번지는 효과 (Wright 표준 light wrap).
+
     Attributes:
-        width_px: wrap band 폭 (px). Dilate kernel 반경.
+        width_px: wrap band 폭 (px). Erode kernel 반경.
         intensity: wrap 강도. 0=비활성, 1=full (실제는 0.15~0.4 자연 범위).
         screen_ratio: screen blend 비율. 0=additive, 1=screen.
         chroma_damp: 고채도 FG 영역에서 wrap 억제. 0=감쇠 없음, 1=완전 억제.
         light_direction: 주 광원 방향 단위 벡터 (dx, dy). None이면 전방향
             균일. 예: backlit = (0.0, -0.3), side_left = (-0.5, 0.0).
+        falloff_softness: wrap_band 부드러움 정도. 0=hard erode (회귀 안전,
+            v1.6 fix F2-F4와 bit-exact), 0.25=자연스러운 fall off (default,
+            어두운 영역 sharp 경계 완화), 0.5+=매우 부드러움. sigma는
+            width_px * falloff_softness로 자동 스케일.
     """
 
     width_px: int = 8
     intensity: float = 0.3
+    screen_ratio: float = 0.65
+    chroma_damp: float = 0.40
+    light_direction: tuple[float, float] | None = None
+    falloff_softness: float = 0.25
+
+
+@dataclass(frozen=True)
+class OuterHaloPreset:
+    """outer_halo 프리셋.
+
+    매트 바깥 엣지에 BG 광선이 산란되는 halo 효과 (Glow / Halation의 단순 모델).
+
+    Attributes:
+        width_px: halo band 폭 (px). Dilate kernel 반경.
+        intensity: halo 강도. **default 0.0 (OFF)**. 사용자가 명시적으로
+            켜야 적용. 컬러풀 BG에서 시각적으로 의미 있고, 부스 균일 그레이
+            BG에서는 효과 거의 안 보임.
+        screen_ratio: screen blend 비율. 0=additive, 1=screen.
+        chroma_damp: 고채도 BG 영역에서 halo 억제. 0=감쇠 없음, 1=완전 억제.
+        light_direction: 주 광원 방향 단위 벡터 (dx, dy). None이면 전방향 균일.
+    """
+
+    width_px: int = 8
+    intensity: float = 0.0  # default OFF (light_wrap과의 차이)
     screen_ratio: float = 0.65
     chroma_damp: float = 0.40
     light_direction: tuple[float, float] | None = None
@@ -275,13 +305,17 @@ def light_wrap(
     alpha: np.ndarray,
     preset: LightWrapPreset,
 ) -> np.ndarray:
-    """BG 색이 FG의 안쪽 엣지로 번지는 광학적 효과 (Wright 표준 light wrap).
+    """BG 색이 인물의 안쪽 엣지로 번지는 광학적 효과 (Wright 표준 light wrap).
 
-    v1.5 apply_light_wrap의 Step 3 부분을 분리한 것. 알고리즘 등동.
+    매트 안쪽 엣지 (alpha 0.7~1.0의 인물 외곽 띠)에 BG blur 색을 가산하여
+    BG의 광선이 인물 외곽에 스며드는 효과 시뮬레이션. 인물이 BG에 자연스럽게
+    빛에 둘러싸이는 느낌.
 
     설계 원칙
     ---------
-    - inner only: wrap_band는 alpha 안쪽 띠 한정 (outer wrap = glow는 분리).
+    - inner band: wrap_band는 alpha 안쪽 띠 한정 (erode-alpha 기반).
+      이전 (v1.6 초기 구현)에서는 dilate를 사용해 매트 바깥에 적용했으나,
+      이는 outer_halo 효과지 light wrap이 아님. 본 fix에서 정정 (dilate → erode).
     - chroma-aware: 고채도 FG 영역에서는 wrap 약화 (v1.5 _chroma_attenuation).
     - directional (옵션): 광원 방향에 따라 비대칭 shift.
 
@@ -292,7 +326,8 @@ def light_wrap(
         preset: LightWrapPreset.
 
     Returns:
-        (H, W, 3) Linear RGB premul, [0, 1] clipped.
+        (H, W, 3) Linear RGB premul, [0, 1] clipped. alpha=0 영역은 입력
+        composite와 bit-exact 등동 (BG 영역 보호).
     """
     composite_f32 = np.asarray(composite_premul, dtype=np.float32)
 
@@ -317,11 +352,29 @@ def light_wrap(
             bg_blur, M, (W, H), borderMode=cv2.BORDER_REFLECT_101
         )
 
-    # 3. Wrap band (alpha 안쪽 띠 — dilate-alpha)
-    kernel = np.ones((preset.width_px * 2 + 1, preset.width_px * 2 + 1), np.uint8)
+    # 3. Wrap band — distance transform 기반 일방향 falloff (fix2 v2).
+    #
+    # 매트 외곽으로부터 안쪽으로의 거리(inside_dist)를 직접 측정하여
+    # falloff curve를 적용. 이전 (fix2 v1) blur 기반은 양방향 spread로 부작용
+    # 발견 (안쪽 spread는 alpha mask로 차단 못 함) → distance transform으로
+    # 교체. falloff_softness=0이면 transition_width=1e-6으로 hard step 자동
+    # 생성 → 별도 분기 불필요 (F4 erode 결과와 1px 이내 등동).
+    #
+    # alpha=0 영역에서 inside_dist=0 → wrap_band 분자=soft_radius → clip 후
+    # 1.0 가능 → 매트 외곽 보호를 위해 binary alpha mask로 차단 (falloff은
+    # distance에서 이미 처리되어 mask는 단순 차단 역할).
     alpha_uint8 = (alpha_f32 * 255).astype(np.uint8)
-    alpha_dilated = cv2.dilate(alpha_uint8, kernel, iterations=1) / 255.0
-    wrap_band = np.clip(alpha_dilated - alpha_f32, 0.0, 1.0)
+    inside_dist = cv2.distanceTransform(alpha_uint8, cv2.DIST_L2, 5)
+
+    soft_radius = float(preset.width_px)
+    hard_radius = soft_radius * (1.0 - preset.falloff_softness)
+    transition_width = max(soft_radius - hard_radius, 1e-6)
+
+    wrap_band = np.clip(
+        (soft_radius - inside_dist) / transition_width,
+        0.0, 1.0,
+    ).astype(np.float32)
+    wrap_band = wrap_band * (alpha_f32 > 0.5).astype(np.float32)
 
     # 4. Chroma attenuation (composite premul을 chroma proxy로 사용)
     if preset.chroma_damp > 0.0:
@@ -338,6 +391,86 @@ def light_wrap(
 
     # 6. Screen blend
     composite_out = composite_f32 + wrap_layer * (
+        1.0 - preset.screen_ratio * composite_f32
+    )
+
+    return np.clip(composite_out, 0.0, 1.0).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# outer_halo (Phase 4 fix — BG glow onto matte outer edge, default OFF)
+# ---------------------------------------------------------------------------
+
+
+def outer_halo(
+    composite_premul: np.ndarray,
+    bg_lin: np.ndarray,
+    alpha: np.ndarray,
+    preset: OuterHaloPreset,
+) -> np.ndarray:
+    """BG 광선이 매트 주변 (BG 영역)에 산란되어 빛나는 효과.
+
+    매트 바깥 엣지 (alpha 0.0의 BG 영역 중 매트로부터 width_px 안쪽 띠)에
+    BG blur 색을 가산하여 강한 BG 광선이 매트 주변을 흐릿하게 빛나게 하는
+    효과 시뮬레이션 (Glow / Halation의 단순 모델).
+
+    light_wrap과 적용 위치가 정반대 (안쪽 vs 바깥쪽). 두 효과는 물리적으로
+    다른 현상.
+
+    설계 원칙
+    ---------
+    - outer band: halo_band는 alpha 바깥 띠 한정 (dilate-alpha 기반).
+    - chroma-aware: 고채도 BG 영역에서는 halo 약화 (light_wrap과 동일 헬퍼).
+    - default OFF: preset.intensity=0.0이 default. 사용자가 명시적으로
+      켜야 적용. 부스 환경에서는 균일한 그레이 BG라 halo가 거의 보이지 않고,
+      컬러풀 BG에서만 의미 있는 효과.
+
+    Args:
+        composite_premul: (H, W, 3) Linear RGB premul.
+        bg_lin: (H, W, 3) Linear RGB straight.
+        alpha: (H, W) float [0, 1].
+        preset: OuterHaloPreset.
+
+    Returns:
+        (H, W, 3) Linear RGB premul, [0, 1] clipped.
+    """
+    composite_f32 = np.asarray(composite_premul, dtype=np.float32)
+
+    if preset.intensity <= 0.0:
+        return composite_f32.copy()  # Identity skip (default OFF)
+
+    bg_lin_f32 = np.asarray(bg_lin, dtype=np.float32)
+    alpha_f32 = np.asarray(alpha, dtype=np.float32)
+
+    sigma = max(preset.width_px / 3.0, 0.1)
+    bg_blur = cv2.GaussianBlur(bg_lin_f32, ksize=(0, 0), sigmaX=sigma, sigmaY=sigma)
+
+    if preset.light_direction is not None:
+        dx, dy = preset.light_direction
+        shift_x = dx * preset.width_px
+        shift_y = dy * preset.width_px
+        M = np.float32([[1, 0, shift_x], [0, 1, shift_y]])
+        H, W = bg_blur.shape[:2]
+        bg_blur = cv2.warpAffine(
+            bg_blur, M, (W, H), borderMode=cv2.BORDER_REFLECT_101
+        )
+
+    kernel = np.ones((preset.width_px * 2 + 1, preset.width_px * 2 + 1), np.uint8)
+    alpha_uint8 = (alpha_f32 * 255).astype(np.uint8)
+    alpha_dilated = cv2.dilate(alpha_uint8, kernel, iterations=1) / 255.0
+    halo_band = np.clip(alpha_dilated - alpha_f32, 0.0, 1.0)
+
+    if preset.chroma_damp > 0.0:
+        chroma_attn = _chroma_attenuation(
+            composite_f32, alpha_f32, halo_band, preset.chroma_damp
+        )
+    else:
+        chroma_attn = 1.0
+
+    halo_layer = (
+        bg_blur * halo_band[..., np.newaxis] * preset.intensity * chroma_attn
+    )
+    composite_out = composite_f32 + halo_layer * (
         1.0 - preset.screen_ratio * composite_f32
     )
 

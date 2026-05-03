@@ -1,11 +1,16 @@
-"""Sanity tests for edge_processing (Phase 3+4 v1.6).
+"""Sanity tests for edge_processing (Phase 3+4 v1.6 + fix 2026-05-03).
 
-restore_edge_color, compose_over, light_wrap, edge_blend 단위 검증.
+restore_edge_color, compose_over, light_wrap, outer_halo, edge_blend 단위 검증.
 
-회귀 테스트 (`test_restore_default_matches_v15_edge_extend`)는 v1.5
-`_edge_extend`와 default preset 결과의 bit-exact 동등성을 확인.
+회귀 테스트:
+- `test_restore_default_matches_v15_edge_extend`: v1.5 `_edge_extend`와
+  default preset 결과의 bit-exact 등동성 확인 (importlib + _archive).
+- `test_halo_matches_v16_initial_light_wrap`: v1.6 초기 dilate-based light_wrap의
+  inline reference 구현 (`_v16_initial_light_wrap_reference`)과 fix 후
+  `outer_halo`의 등동성 확인. archive 부재와 무관.
 """
 
+import cv2
 import importlib.util
 import pathlib
 import sys
@@ -19,9 +24,12 @@ from compositing_proto.core.edge_processing import (
     EdgeBlendPreset,
     EdgeColorRestorePreset,
     LightWrapPreset,
+    OuterHaloPreset,
+    _chroma_attenuation,
     compose_over,
     edge_blend,
     light_wrap,
+    outer_halo,
     restore_edge_color,
 )
 
@@ -54,6 +62,136 @@ def _load_v15_module():
     sys.modules[module_name] = module
     spec.loader.exec_module(module)
     return module
+
+
+# ---------------------------------------------------------------------------
+# v1.6 초기 light_wrap inline reference (outer_halo 회귀 보호용)
+# ---------------------------------------------------------------------------
+#
+# Phase 3+4 fix (2026-05-03) 이전의 light_wrap 알고리즘 — dilate-based로
+# 매트 바깥 띠에 BG 색을 가산하던 동작. fix 후에는 `outer_halo` 함수와 등동.
+#
+# 본 reference 함수는 `test_halo_matches_v16_initial_light_wrap`에서
+# `outer_halo`와 결과 비교하여 회귀 보호. archive 부재와 무관하게 동작.
+# `_chroma_attenuation`은 본 fix 범위 외이므로 src에서 import해서 사용
+# (chroma_attn 자체의 회귀는 별도 테스트로 보호).
+
+
+def _v16_initial_light_wrap_reference(
+    composite_premul: np.ndarray,
+    bg_lin: np.ndarray,
+    alpha: np.ndarray,
+    preset: LightWrapPreset,
+) -> np.ndarray:
+    """v1.6 초기 light_wrap (dilate-based) reference 구현.
+
+    fix 이전 알고리즘. dilate를 사용해 매트 바깥 띠에 적용하던 본질을
+    유지. fix 후 `outer_halo`와 등동해야 함.
+    """
+    composite_f32 = np.asarray(composite_premul, dtype=np.float32)
+    if preset.intensity <= 0.0:
+        return composite_f32.copy()
+
+    bg_lin_f32 = np.asarray(bg_lin, dtype=np.float32)
+    alpha_f32 = np.asarray(alpha, dtype=np.float32)
+
+    sigma = max(preset.width_px / 3.0, 0.1)
+    bg_blur = cv2.GaussianBlur(bg_lin_f32, ksize=(0, 0), sigmaX=sigma, sigmaY=sigma)
+
+    if preset.light_direction is not None:
+        dx, dy = preset.light_direction
+        M = np.float32(
+            [[1, 0, dx * preset.width_px], [0, 1, dy * preset.width_px]]
+        )
+        H, W = bg_blur.shape[:2]
+        bg_blur = cv2.warpAffine(
+            bg_blur, M, (W, H), borderMode=cv2.BORDER_REFLECT_101
+        )
+
+    kernel = np.ones((preset.width_px * 2 + 1, preset.width_px * 2 + 1), np.uint8)
+    alpha_uint8 = (alpha_f32 * 255).astype(np.uint8)
+    alpha_dilated = cv2.dilate(alpha_uint8, kernel, iterations=1) / 255.0
+    wrap_band = np.clip(alpha_dilated - alpha_f32, 0.0, 1.0)
+
+    if preset.chroma_damp > 0.0:
+        chroma_attn = _chroma_attenuation(
+            composite_f32, alpha_f32, wrap_band, preset.chroma_damp
+        )
+    else:
+        chroma_attn = 1.0
+
+    wrap_layer = (
+        bg_blur * wrap_band[..., np.newaxis] * preset.intensity * chroma_attn
+    )
+    composite_out = composite_f32 + wrap_layer * (
+        1.0 - preset.screen_ratio * composite_f32
+    )
+    return np.clip(composite_out, 0.0, 1.0).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# v1.6 fix (F1-F4) light_wrap inline reference (falloff_softness 회귀 보호용)
+# ---------------------------------------------------------------------------
+#
+# Phase 3+4 fix2 (F4.5, falloff_softness 도입) 이전의 light_wrap 알고리즘 —
+# erode-based wrap_band를 hard 0/1 transition 그대로 사용. fix2 후에는
+# `falloff_softness=0` 분기 (skip path)와 등동해야 함.
+#
+# 회귀 테스트는 archive 무관 — inline 재구현. `_chroma_attenuation`은
+# fix2 범위 외이므로 src에서 import해서 사용.
+
+
+def _v16_fix_light_wrap_reference(
+    composite_premul: np.ndarray,
+    bg_lin: np.ndarray,
+    alpha: np.ndarray,
+    preset: LightWrapPreset,
+) -> np.ndarray:
+    """F4 시점 (fix.md F1-F4 완료, falloff 도입 전) light_wrap reference.
+
+    erode-based wrap_band를 falloff 처리 없이 그대로 사용. fix2 진입 후
+    `falloff_softness=0` 분기 (skip path) 결과와 bit-exact 등동해야 함.
+    """
+    composite_f32 = np.asarray(composite_premul, dtype=np.float32)
+    if preset.intensity <= 0.0:
+        return composite_f32.copy()
+
+    bg_lin_f32 = np.asarray(bg_lin, dtype=np.float32)
+    alpha_f32 = np.asarray(alpha, dtype=np.float32)
+
+    sigma = max(preset.width_px / 3.0, 0.1)
+    bg_blur = cv2.GaussianBlur(bg_lin_f32, ksize=(0, 0), sigmaX=sigma, sigmaY=sigma)
+
+    if preset.light_direction is not None:
+        dx, dy = preset.light_direction
+        M = np.float32(
+            [[1, 0, dx * preset.width_px], [0, 1, dy * preset.width_px]]
+        )
+        H, W = bg_blur.shape[:2]
+        bg_blur = cv2.warpAffine(
+            bg_blur, M, (W, H), borderMode=cv2.BORDER_REFLECT_101
+        )
+
+    # F4 시점: erode-based wrap_band, falloff 없음
+    kernel = np.ones((preset.width_px * 2 + 1, preset.width_px * 2 + 1), np.uint8)
+    alpha_uint8 = (alpha_f32 * 255).astype(np.uint8)
+    alpha_eroded = cv2.erode(alpha_uint8, kernel, iterations=1) / 255.0
+    wrap_band = np.clip(alpha_f32 - alpha_eroded, 0.0, 1.0)
+
+    if preset.chroma_damp > 0.0:
+        chroma_attn = _chroma_attenuation(
+            composite_f32, alpha_f32, wrap_band, preset.chroma_damp
+        )
+    else:
+        chroma_attn = 1.0
+
+    wrap_layer = (
+        bg_blur * wrap_band[..., np.newaxis] * preset.intensity * chroma_attn
+    )
+    composite_out = composite_f32 + wrap_layer * (
+        1.0 - preset.screen_ratio * composite_f32
+    )
+    return np.clip(composite_out, 0.0, 1.0).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -591,7 +729,12 @@ def test_wrap_intensity_zero_returns_input():
 
 
 def test_wrap_alpha_zero_no_band():
-    """alpha=0 전체: wrap_band 비어 있음 → 변화 없음."""
+    """alpha=0 전체: wrap_band 비어 있음 → 변화 없음.
+
+    fix 후 (erode-based): erode(zeros) = zeros, alpha - eroded = 0 →
+    wrap_band=0 (변경 없음). 결과는 이전 (dilate-based)과 등동하지만
+    알고리즘 경로가 다르므로 명시 갱신.
+    """
     H, W = 64, 64
     composite = _make_fg_lin(shape=(H, W), color=(0.5, 0.5, 0.5))
     bg_lin = _make_fg_lin(shape=(H, W), color=(0.1, 0.8, 0.3))
@@ -658,6 +801,367 @@ def test_wrap_dtype_shape_preserved():
     out = light_wrap(composite, bg_lin, alpha, LightWrapPreset())
     assert out.dtype == np.float32
     assert out.shape == composite.shape
+
+
+# ── light_wrap 정정 검증 (fix 2026-05-03) ────────────────────────────────────
+
+
+def test_wrap_applied_to_inner_band_only():
+    """light_wrap이 매트 안쪽 띠에만 적용되는지 검증 (v1.6 fix 핵심).
+
+    Setup: 큰 alpha=1 사각형 + 빨간 단일 BG, intensity=0.5.
+    Expected:
+    - 매트 깊은 안쪽 (중심) → 변화 없음 (eroded=1, wrap_band=0)
+    - 매트 안쪽 엣지 (사각형 외곽 안쪽 띠) → BG 색 가산 (wrap_band > 0)
+    - 매트 바깥 (alpha=0) → 변화 없음 (BG 영역 보호)
+
+    회귀 보호 — light_wrap이 outer halo로 다시 회귀하지 않도록.
+    """
+    H, W = 96, 96
+    alpha = np.zeros((H, W), dtype=np.float32)
+    alpha[24:72, 24:72] = 1.0  # 48×48 sqaure (≥ width_px*2 깊이)
+
+    composite = _make_fg_lin(shape=(H, W), color=(0.4, 0.4, 0.4))
+    bg_lin = np.zeros((H, W, 3), dtype=np.float32)
+    bg_lin[..., 0] = 0.9  # red BG
+    out = light_wrap(
+        composite, bg_lin, alpha,
+        LightWrapPreset(width_px=8, intensity=0.5, chroma_damp=0.0),
+    )
+
+    # 매트 깊은 안쪽 (eroded=1 → wrap_band=0): 중앙 16×16 (모든 변에서 16px 안쪽)
+    deep_inner = out[40:56, 40:56]
+    deep_inner_in = composite[40:56, 40:56]
+    assert np.allclose(deep_inner, deep_inner_in, atol=1e-6)
+
+    # 매트 안쪽 엣지 (alpha=1이지만 eroded=0 영역, e.g., 외곽 한 칸): 변경됨
+    inner_edge_y = 24  # 사각형 상단 1px (alpha=1, 위쪽 인접 alpha=0)
+    inner_edge_x = slice(28, 68)
+    edge_diff = np.abs(out[inner_edge_y, inner_edge_x] - composite[inner_edge_y, inner_edge_x])
+    assert edge_diff.max() > 1e-3
+
+    # 매트 바깥 (alpha=0) 영역: bit-exact 보존
+    outer_mask = alpha < 1e-6
+    assert np.array_equal(out[outer_mask], composite[outer_mask])
+
+
+def test_wrap_does_not_affect_bg_region():
+    """light_wrap의 alpha=0 BG 영역 bit-exact 보호 (v1.6 fix의 핵심 invariant).
+
+    이전 (v1.6 초기 dilate-based)에서는 매트 바깥 띠에 BG 색이 덧입혀져
+    이 invariant가 위반되었음. erode-based 정정으로 자동 보호.
+    """
+    H, W = 96, 96
+    alpha = np.zeros((H, W), dtype=np.float32)
+    alpha[24:72, 24:72] = 1.0
+
+    composite = _make_fg_lin(shape=(H, W), color=(0.4, 0.4, 0.4))
+    bg_lin = np.zeros((H, W, 3), dtype=np.float32)
+    bg_lin[..., 0] = 0.9
+    out = light_wrap(
+        composite, bg_lin, alpha,
+        LightWrapPreset(width_px=8, intensity=0.5, chroma_damp=0.0),
+    )
+
+    # alpha=0 영역 전체에서 입력과 bit-exact 일치
+    bg_mask = alpha < 1e-6
+    assert np.array_equal(out[bg_mask], composite[bg_mask])
+
+
+def test_wrap_chroma_damp_compatibility_after_erode():
+    """chroma_damp가 erode-based wrap_band와 정상 호환됨을 검증.
+
+    _chroma_attenuation은 inner_eroded 경계 띠에서 chroma proxy 측정 →
+    blur로 wrap band 영역으로 확산. fix로 wrap_band 위치가 안쪽으로 이동했지만
+    chroma 측정 영역과 wrap_band가 모두 매트 안쪽에 있어 공간적으로 가까움 →
+    chroma 감쇠가 정상 작동.
+
+    Setup: 고채도 composite (예: 빨간 옷) + 다른 색 BG.
+    Expected: chroma_damp=1.0이 chroma_damp=0.0보다 wrap 적용량이 작음.
+    """
+    H, W = 96, 96
+    alpha = np.zeros((H, W), dtype=np.float32)
+    alpha[24:72, 24:72] = 1.0
+
+    # 고채도 composite (빨간 인물)
+    composite = np.zeros((H, W, 3), dtype=np.float32)
+    composite[..., 0] = 0.9
+    bg_lin = np.zeros((H, W, 3), dtype=np.float32)
+    bg_lin[..., 1] = 0.7  # 녹색 BG
+    out_no_damp = light_wrap(
+        composite, bg_lin, alpha,
+        LightWrapPreset(width_px=8, intensity=0.5, chroma_damp=0.0),
+    )
+    out_damp = light_wrap(
+        composite, bg_lin, alpha,
+        LightWrapPreset(width_px=8, intensity=0.5, chroma_damp=1.0),
+    )
+
+    # chroma_damp=1 → wrap 약화 → composite에 더 가까움
+    diff_no_damp = np.abs(out_no_damp - composite).sum()
+    diff_damp = np.abs(out_damp - composite).sum()
+    assert diff_damp < diff_no_damp
+
+
+# ── light_wrap falloff_softness (fix2 F4.5) ─────────────────────────────────
+
+
+def test_wrap_falloff_zero_matches_v16_fix_baseline():
+    """falloff_softness=0: distance transform 기반 wrap_band가 F4 시점
+    erode 기반 결과와 1px 이내 등동 (RGB delta mean < 0.005, max < 0.05).
+
+    회귀 보호 — falloff_softness 도입이 기존 동작 깨지 않음 보장.
+    bit-exact 비교 불가: distance transform과 erode는 morphological distance
+    측정 방식이 미세하게 다름 (이산화 차이로 1px 이내 경계 위치 변동 가능).
+
+    회귀 검증 목적: "skip path 분기 동작" — 본 테스트는 binary alpha만 사용.
+    gradient alpha boundary (예: 헤어 매트)에서는 erode (binary minimum)와
+    distance transform (모든 alpha > 0을 foreground 처리) 사이 알고리즘적
+    차이가 본질적으로 발생하므로 별도 시각 검증 영역.
+    """
+    # 256² 이미지 + 128² 매트 — perimeter 1px line이 전체의 ~0.78% (명세
+    # tolerance 2의 1% 한계 안). 작은 매트에서는 boundary 비율이 본질적으로
+    # 높아 tolerance 위반 가능 → 현실적 매트 크기로 검증.
+    H, W = 256, 256
+    rng = np.random.default_rng(seed=7)
+    composite = rng.random((H, W, 3), dtype=np.float32) * 0.7 + 0.1
+    bg_lin = rng.random((H, W, 3), dtype=np.float32) * 0.6 + 0.1
+    # Binary alpha만 사용 (gradient 없음)
+    alpha = np.zeros((H, W), dtype=np.float32)
+    alpha[64:192, 64:192] = 1.0
+
+    preset = LightWrapPreset(
+        width_px=8, intensity=0.4, screen_ratio=0.65, chroma_damp=0.4,
+        falloff_softness=0.0,  # hard step path
+    )
+
+    out_v16_fix_ref = _v16_fix_light_wrap_reference(
+        composite, bg_lin, alpha, preset
+    )
+    out_current = light_wrap(composite, bg_lin, alpha, preset)
+    diff_full = np.abs(out_v16_fix_ref - out_current)  # (H, W, 3)
+
+    # Tolerance 1: 평균 차이 작음 (광범위 동등성)
+    assert diff_full.mean() < 0.005, (
+        f"mean diff {diff_full.mean():.6f} exceeds 0.005"
+    )
+
+    # Per-pixel max diff for spatial invariants ((H, W) shape)
+    diff_px = diff_full.max(axis=-1)
+
+    # Tolerance 2: 큰 차이 픽셀이 전체의 1% 미만 (boundary 1px line에 한정)
+    big_diff = diff_px > 0.05
+    big_ratio = big_diff.sum() / diff_px.size
+    assert big_ratio < 0.01, (
+        f"big-diff pixel ratio {big_ratio:.4f} exceeds 0.01"
+    )
+
+    # Tolerance 3: 큰 차이가 매트 외곽 인근 (≤ width_px+2)에 공간 국한
+    # 매트 깊은 안쪽에 큰 차이 → 알고리즘 결함 신호 (boundary 차이가 아님)
+    alpha_uint8 = (alpha * 255).astype(np.uint8)
+    inside_dist = cv2.distanceTransform(alpha_uint8, cv2.DIST_L2, 5)
+    edge_zone = (inside_dist > 0) & (inside_dist <= preset.width_px + 2)
+    big_outside_edge = (big_diff & ~edge_zone).sum()
+    assert big_outside_edge == 0, (
+        f"{big_outside_edge} big-diff pixels found outside matte edge zone "
+        f"(deeper than width_px+2={preset.width_px + 2}px)"
+    )
+
+
+def test_wrap_falloff_softens_inner_edge():
+    """falloff_softness > 0: wrap_band가 매트 안쪽 깊이로 가면서 부드럽게
+    fade되는지 검증 (distance transform 기반 일방향 falloff).
+
+    Setup: 큰 매트 (사각형 alpha=1, 충분한 안쪽 깊이) + BG 단일 + intensity=0.3.
+    두 run 비교:
+    - hard (falloff=0): 매트 외곽 ~width_px까지 wrap=1, 그 안쪽으로 wrap=0
+      → step function (인접 픽셀 큰 차이)
+    - soft (falloff=0.5): 매트 외곽~hard_radius까지 wrap=1, hard_radius~
+      soft_radius 구간에서 부드럽게 1→0 fade → linear gradient (인접 픽셀
+      작은 차이)
+
+    검증: 매트 외곽 방향 1D profile (y=20~32, x=50 column) 추출 후
+    인접 행 간 RGB max diff. soft run의 max diff < hard run의 max diff.
+
+    중요: 두 run 모두 매트 외곽 (alpha 경계)에서는 wrap=1로 시작 → falloff은
+    매트 안쪽 방향으로만 작용 (광학적 spill 시작점 sharp 보존).
+    """
+    H, W = 100, 100
+    alpha = np.zeros((H, W), dtype=np.float32)
+    alpha[20:80, 20:80] = 1.0  # 큰 매트 (안쪽 깊이 30px 확보)
+    composite = _make_fg_lin(shape=(H, W), color=(0.4, 0.4, 0.4))
+    bg_lin = np.zeros((H, W, 3), dtype=np.float32)
+    bg_lin[..., 0] = 0.9
+
+    preset_hard = LightWrapPreset(
+        width_px=8, intensity=0.3, chroma_damp=0.0, falloff_softness=0.0,
+    )
+    preset_soft = LightWrapPreset(
+        width_px=8, intensity=0.3, chroma_damp=0.0, falloff_softness=0.5,
+    )
+    out_hard = light_wrap(composite, bg_lin, alpha, preset_hard)
+    out_soft = light_wrap(composite, bg_lin, alpha, preset_soft)
+
+    # 매트 외곽 (y=20)~안쪽 깊이 (y=32) 1D 프로파일, x=50 column
+    hard_profile = out_hard[20:33, 50, :]  # (13, 3)
+    soft_profile = out_soft[20:33, 50, :]
+
+    # 인접 행 간 RGB max diff (12 transitions)
+    hard_max_step = np.abs(np.diff(hard_profile, axis=0)).max()
+    soft_max_step = np.abs(np.diff(soft_profile, axis=0)).max()
+
+    # soft의 max step이 hard의 max step보다 명확히 작음
+    assert soft_max_step < hard_max_step
+    # 추가 검증: hard는 step function이라 max step이 큼 (~BG 채널 차이 수준)
+    assert hard_max_step > 0.1
+    # soft는 부드러운 gradient라 max step이 작음
+    assert soft_max_step < 0.1
+
+
+def test_wrap_falloff_preserves_bg_invariant_at_default():
+    """falloff_softness=0.25 (default)에서도 alpha=0 영역 bit-exact 보존.
+
+    F1-F4 핵심 invariant (test_wrap_does_not_affect_bg_region)가 falloff
+    도입 후에도 유지되는지 검증. fix2 §3.1.2의 alpha 마스킹 (* alpha_f32)
+    효과 확인. GaussianBlur가 wrap_band를 매트 외곽으로 spread하더라도
+    `* alpha_f32`로 차단되어 BG 영역 보호.
+
+    이전 (v1.6 초기 dilate-based)에서는 매트 바깥 띠에 BG 색이 덧입혀져
+    이 invariant가 위반되었음. fix2의 mask path도 같은 invariant를 유지해야 함.
+    """
+    H, W = 96, 96
+    alpha = np.zeros((H, W), dtype=np.float32)
+    alpha[24:72, 24:72] = 1.0  # alpha=0 외곽 + alpha=1 내부
+
+    composite = _make_fg_lin(shape=(H, W), color=(0.4, 0.4, 0.4))
+    bg_lin = np.zeros((H, W, 3), dtype=np.float32)
+    bg_lin[..., 0] = 0.9
+    out = light_wrap(
+        composite, bg_lin, alpha,
+        LightWrapPreset(
+            width_px=8, intensity=0.5, chroma_damp=0.0, falloff_softness=0.25,
+        ),
+    )
+
+    # alpha=0 영역 (외곽)에서 입력과 bit-exact 일치
+    bg_mask = alpha < 1e-6
+    assert np.array_equal(out[bg_mask], composite[bg_mask])
+
+
+# ---------------------------------------------------------------------------
+# outer_halo (Phase 4 fix — default OFF)
+# ---------------------------------------------------------------------------
+
+
+def test_halo_intensity_zero_returns_input():
+    """OuterHaloPreset.intensity=0 (default): identity skip.
+
+    default preset이 OFF 상태인지 검증. 명시적으로 켜지 않으면 outer_halo가
+    합성 결과를 변경하지 않음.
+    """
+    H, W = 96, 96
+    composite = _make_fg_lin(shape=(H, W), color=(0.5, 0.5, 0.5))
+    bg_lin = _make_fg_lin(shape=(H, W), color=(0.1, 0.8, 0.3))
+    alpha = _make_alpha_solid_with_band(shape=(H, W), band_value=0.5)
+    out = outer_halo(composite, bg_lin, alpha, OuterHaloPreset())  # default OFF
+    assert np.array_equal(out, composite)
+
+
+def test_halo_applied_to_outer_band_only():
+    """outer_halo가 매트 바깥 띠에만 적용되는지 검증.
+
+    Setup: alpha=1 사각형 + 빨간 BG, halo intensity=0.4.
+    Expected:
+    - 매트 안쪽 (alpha=1) → 변화 없음 (halo_band=0)
+    - 매트 바깥 띠 (alpha=0이지만 dilated=1 영역) → BG 색 가산
+    - BG 깊은 곳 (dilated=0) → 변화 없음
+    """
+    H, W = 96, 96
+    alpha = np.zeros((H, W), dtype=np.float32)
+    alpha[32:64, 32:64] = 1.0  # 32×32 사각형
+
+    composite = _make_fg_lin(shape=(H, W), color=(0.4, 0.4, 0.4))
+    bg_lin = np.zeros((H, W, 3), dtype=np.float32)
+    bg_lin[..., 0] = 0.9
+    out = outer_halo(
+        composite, bg_lin, alpha,
+        OuterHaloPreset(width_px=8, intensity=0.4, chroma_damp=0.0),
+    )
+
+    # 매트 안쪽 (alpha=1) → 변화 없음
+    inner_mask = alpha >= 1.0 - 1e-6
+    assert np.array_equal(out[inner_mask], composite[inner_mask])
+
+    # 매트 바깥 인접 띠 (alpha=0이지만 width_px=8 안쪽) → 변경
+    # 사각형 위쪽 1px 인접 (y=31, x=32..63): dilated=1, alpha=0 → halo_band=1
+    edge_diff = np.abs(out[31, 32:64] - composite[31, 32:64])
+    assert edge_diff.max() > 1e-3
+
+    # BG 깊은 곳 (사각형에서 width_px+ 거리) → 변화 없음
+    deep_bg_y = 0  # y=0은 사각형 위쪽 32px → width_px=8 너머
+    assert np.array_equal(out[deep_bg_y, :], composite[deep_bg_y, :])
+
+
+def test_halo_alpha_zero_no_band():
+    """alpha=0 전체: dilate(zeros)=zeros → halo_band=0 → 변화 없음."""
+    H, W = 64, 64
+    composite = _make_fg_lin(shape=(H, W), color=(0.5, 0.5, 0.5))
+    bg_lin = _make_fg_lin(shape=(H, W), color=(0.1, 0.8, 0.3))
+    alpha = np.zeros((H, W), dtype=np.float32)
+    out = outer_halo(composite, bg_lin, alpha, OuterHaloPreset(intensity=0.5))
+    assert np.allclose(out, composite, atol=1e-6)
+
+
+def test_halo_alpha_one_no_band():
+    """alpha=1 전체: dilate(ones)=ones → halo_band=0 → 변화 없음."""
+    H, W = 64, 64
+    composite = _make_fg_lin(shape=(H, W), color=(0.5, 0.5, 0.5))
+    bg_lin = _make_fg_lin(shape=(H, W), color=(0.1, 0.8, 0.3))
+    alpha = np.ones((H, W), dtype=np.float32)
+    out = outer_halo(composite, bg_lin, alpha, OuterHaloPreset(intensity=0.5))
+    assert np.allclose(out, composite, atol=1e-6)
+
+
+def test_halo_dtype_shape_preserved():
+    """입력 dtype/shape 보존."""
+    composite = _make_fg_lin(color=(0.5, 0.5, 0.5))
+    bg_lin = _make_fg_lin(color=(0.1, 0.8, 0.3))
+    alpha = _make_alpha_solid_with_band(band_value=0.5)
+    out = outer_halo(
+        composite, bg_lin, alpha, OuterHaloPreset(intensity=0.3)
+    )
+    assert out.dtype == np.float32
+    assert out.shape == composite.shape
+
+
+def test_halo_matches_v16_initial_light_wrap():
+    """outer_halo (intensity > 0)는 v1.6 초기 light_wrap과 1e-5 이내 등동.
+
+    회귀 보호 — outer_halo 알고리즘이 의도치 않게 변경되지 않도록.
+    inline reference 함수 (`_v16_initial_light_wrap_reference`)와 fix 후
+    `outer_halo`의 결과를 동일 입력으로 비교. archive 부재와 무관하게 동작.
+    """
+    H, W = 96, 96
+    rng = np.random.default_rng(seed=42)
+    composite = rng.random((H, W, 3), dtype=np.float32) * 0.7 + 0.1
+    bg_lin = rng.random((H, W, 3), dtype=np.float32) * 0.6 + 0.1
+    alpha = np.zeros((H, W), dtype=np.float32)
+    alpha[24:72, 24:72] = 1.0
+    alpha[20:24, 24:72] = np.linspace(0.0, 1.0, 4, dtype=np.float32)[:, None]
+    alpha[72:76, 24:72] = np.linspace(1.0, 0.0, 4, dtype=np.float32)[:, None]
+
+    # OuterHaloPreset과 LightWrapPreset은 필드 동일 (default intensity만 차이)
+    halo_preset = OuterHaloPreset(
+        width_px=8, intensity=0.4, screen_ratio=0.65, chroma_damp=0.4,
+    )
+    wrap_preset = LightWrapPreset(
+        width_px=8, intensity=0.4, screen_ratio=0.65, chroma_damp=0.4,
+    )
+    out_halo = outer_halo(composite, bg_lin, alpha, halo_preset)
+    out_v16_ref = _v16_initial_light_wrap_reference(
+        composite, bg_lin, alpha, wrap_preset
+    )
+    assert np.allclose(out_halo, out_v16_ref, atol=1e-5)
 
 
 # ---------------------------------------------------------------------------

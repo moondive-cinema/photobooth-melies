@@ -59,9 +59,11 @@ from compositing_proto.core.edge_processing import (
     EdgeBlendPreset,
     EdgeColorRestorePreset,
     LightWrapPreset,
+    OuterHaloPreset,
     compose_over,
     edge_blend,
     light_wrap,
+    outer_halo,
     restore_edge_color,
 )
 from compositing_proto.matting.birefnet_matting import BiRefNetMatter
@@ -129,8 +131,15 @@ class Phase3Diag:
     restore_color_shift_mean: float        # |fg_lin_clean - fg_lin| Linear 평균
     restore_color_shift_max: float         # 같은 metric의 max
     thin_region_pixel_ratio: float         # thin region / 전체 alpha>0 비율 (unmix>0일 때만)
-    light_wrap_active_pixel_ratio: float   # wrap_band > 0 비율
+
+    # light_wrap (fix 후 erode-based — 매트 안쪽 띠)
+    light_wrap_active_pixel_ratio: float   # wrap_band > 0 (안쪽 띠) 비율
     light_wrap_color_shift_mean: float     # |after_wrap - before_wrap| Linear 평균
+
+    # outer_halo (fix 신설 — default OFF)
+    halo_active_pixel_ratio: float         # halo_band > 0 (바깥 띠) 비율
+    halo_color_shift_mean: float           # |after_halo - before_halo| Linear 평균
+
     edge_blend_alpha_shift_mean: float     # |alpha_blended - alpha_input| 띠 평균
 
     # 단계별 시간 (sec)
@@ -155,6 +164,7 @@ def _composite_phase3(
     cast_weight_label: float,
     edge_restore_preset: EdgeColorRestorePreset,
     light_wrap_preset: LightWrapPreset,
+    outer_halo_preset: OuterHaloPreset,
     edge_blend_preset: EdgeBlendPreset,
 ) -> tuple[np.ndarray, np.ndarray, Phase3Diag]:
     """Stage 1 (Oklab) + Stage 2 (Linear RGB premul) → sRGB 출력 + alpha.
@@ -231,17 +241,24 @@ def _composite_phase3(
     composite_after_compose = compose_over(fg_premul, bg_lin, alpha)
     timings["compose"] = time.perf_counter() - t0
 
-    # ── Stage 2: light_wrap ─────────────────────────────────────────────────
+    # ── Stage 2: light_wrap (매트 안쪽 띠) ──────────────────────────────────
     t0 = time.perf_counter()
     composite_after_wrap = light_wrap(
         composite_after_compose, bg_lin, alpha, light_wrap_preset
     )
     timings["light_wrap"] = time.perf_counter() - t0
 
+    # ── Stage 2: outer_halo (매트 바깥 띠, default OFF) ─────────────────────
+    t0 = time.perf_counter()
+    composite_after_halo = outer_halo(
+        composite_after_wrap, bg_lin, alpha, outer_halo_preset
+    )
+    timings["outer_halo"] = time.perf_counter() - t0
+
     # ── Stage 2: edge_blend ─────────────────────────────────────────────────
     t0 = time.perf_counter()
     composite_blended, alpha_out = edge_blend(
-        composite_after_wrap, alpha, edge_blend_preset
+        composite_after_halo, alpha, edge_blend_preset
     )
     timings["edge_blend"] = time.perf_counter() - t0
 
@@ -277,14 +294,16 @@ def _composite_phase3(
     else:
         thin_ratio = 0.0
 
-    # Light wrap 진단
-    kernel = np.ones(
+    # Light wrap 진단 (fix 후: erode-based, 매트 안쪽 띠)
+    # 컬럼 이름 light_wrap_active_pixel_ratio는 v1.6 초기와 동일하지만
+    # 의미가 변경됨 (이전: 매트 외곽 dilate 띠 → 현: 매트 안쪽 erode 띠).
+    wrap_kernel = np.ones(
         (light_wrap_preset.width_px * 2 + 1, light_wrap_preset.width_px * 2 + 1),
         np.uint8,
     )
     alpha_uint8 = (alpha * 255).astype(np.uint8)
-    alpha_dilated = cv2.dilate(alpha_uint8, kernel, iterations=1) / 255.0
-    wrap_band = np.clip(alpha_dilated - alpha, 0.0, 1.0)
+    alpha_eroded = cv2.erode(alpha_uint8, wrap_kernel, iterations=1) / 255.0
+    wrap_band = np.clip(alpha - alpha_eroded, 0.0, 1.0)
     wrap_active_count = int((wrap_band > 0.0).sum())
     wrap_active_ratio = float(wrap_active_count / max(wrap_band.size, 1))
     if wrap_active_count > 0:
@@ -292,6 +311,21 @@ def _composite_phase3(
         wrap_shift_mean = float(wrap_diff[wrap_band > 0.0].mean())
     else:
         wrap_shift_mean = 0.0
+
+    # Outer halo 진단 (dilate-based, 매트 바깥 띠. default OFF면 0)
+    halo_kernel = np.ones(
+        (outer_halo_preset.width_px * 2 + 1, outer_halo_preset.width_px * 2 + 1),
+        np.uint8,
+    )
+    alpha_dilated = cv2.dilate(alpha_uint8, halo_kernel, iterations=1) / 255.0
+    halo_band = np.clip(alpha_dilated - alpha, 0.0, 1.0)
+    halo_active_count = int((halo_band > 0.0).sum())
+    halo_active_ratio = float(halo_active_count / max(halo_band.size, 1))
+    if halo_active_count > 0 and outer_halo_preset.intensity > 0.0:
+        halo_diff = np.abs(composite_after_halo - composite_after_wrap)
+        halo_shift_mean = float(halo_diff[halo_band > 0.0].mean())
+    else:
+        halo_shift_mean = 0.0
 
     # Edge blend alpha shift (띠 영역만)
     inner_edge = 1.0 - np.abs(alpha * 2.0 - 1.0)
@@ -342,6 +376,8 @@ def _composite_phase3(
         thin_region_pixel_ratio=thin_ratio,
         light_wrap_active_pixel_ratio=wrap_active_ratio,
         light_wrap_color_shift_mean=wrap_shift_mean,
+        halo_active_pixel_ratio=halo_active_ratio,
+        halo_color_shift_mean=halo_shift_mean,
         edge_blend_alpha_shift_mean=edge_blend_alpha_mean,
         timings=timings,
     )
@@ -374,11 +410,12 @@ _CSV_HEADER = [
     "restore_color_shift_mean", "restore_color_shift_max",
     "thin_region_pixel_ratio",
     "light_wrap_active_pixel_ratio", "light_wrap_color_shift_mean",
+    "halo_active_pixel_ratio", "halo_color_shift_mean",
     "edge_blend_alpha_shift_mean",
     # 단계별 시간
     "t_anchor_match", "t_cast_match", "t_color_space",
-    "t_restore_edge", "t_compose", "t_light_wrap", "t_edge_blend",
-    "t_linear_to_srgb", "t_jpeg_save", "t_pair_total",
+    "t_restore_edge", "t_compose", "t_light_wrap", "t_outer_halo",
+    "t_edge_blend", "t_linear_to_srgb", "t_jpeg_save", "t_pair_total",
 ]
 
 
@@ -418,11 +455,14 @@ def _csv_row(
         f6(diag.thin_region_pixel_ratio),
         f6(diag.light_wrap_active_pixel_ratio),
         f6(diag.light_wrap_color_shift_mean),
+        f6(diag.halo_active_pixel_ratio),
+        f6(diag.halo_color_shift_mean),
         f6(diag.edge_blend_alpha_shift_mean),
         f4(t.get("anchor_match", 0.0)), f4(t.get("cast_match", 0.0)),
         f4(t.get("color_space", 0.0)),
         f4(t.get("restore_edge", 0.0)), f4(t.get("compose", 0.0)),
-        f4(t.get("light_wrap", 0.0)), f4(t.get("edge_blend", 0.0)),
+        f4(t.get("light_wrap", 0.0)), f4(t.get("outer_halo", 0.0)),
+        f4(t.get("edge_blend", 0.0)),
         f4(t.get("linear_to_srgb", 0.0)), f4(t.get("jpeg_save", 0.0)),
         f4(pair_total),
     ]
@@ -452,6 +492,16 @@ def _build_light_wrap_preset(args: argparse.Namespace) -> LightWrapPreset:
         intensity=float(args.wrap_intensity),
         screen_ratio=float(args.wrap_screen_ratio),
         chroma_damp=float(args.wrap_chroma_damp),
+        light_direction=None,
+    )
+
+
+def _build_outer_halo_preset(args: argparse.Namespace) -> OuterHaloPreset:
+    return OuterHaloPreset(
+        width_px=int(args.halo_width),
+        intensity=float(args.halo_intensity),
+        screen_ratio=float(args.halo_screen_ratio),
+        chroma_damp=float(args.halo_chroma_damp),
         light_direction=None,
     )
 
@@ -507,6 +557,7 @@ def _process(args: argparse.Namespace) -> int:
     )
     edge_restore_preset = _build_edge_restore_preset(args)
     light_wrap_preset = _build_light_wrap_preset(args)
+    outer_halo_preset = _build_outer_halo_preset(args)
     edge_blend_preset = _build_edge_blend_preset(args)
 
     print(f"Strength configs: {[c.label for c in configs]}")
@@ -522,10 +573,16 @@ def _process(args: argparse.Namespace) -> int:
         f"thin_threshold_px={edge_restore_preset.thin_region_threshold_px:.1f}"
     )
     print(
-        f"LightWrapPreset: width_px={light_wrap_preset.width_px} "
+        f"LightWrapPreset (inner band): width_px={light_wrap_preset.width_px} "
         f"intensity={light_wrap_preset.intensity:.2f} "
         f"screen_ratio={light_wrap_preset.screen_ratio:.2f} "
         f"chroma_damp={light_wrap_preset.chroma_damp:.2f}"
+    )
+    print(
+        f"OuterHaloPreset (outer band, default OFF): width_px={outer_halo_preset.width_px} "
+        f"intensity={outer_halo_preset.intensity:.2f} "
+        f"screen_ratio={outer_halo_preset.screen_ratio:.2f} "
+        f"chroma_damp={outer_halo_preset.chroma_damp:.2f}"
     )
     print(f"EdgeBlendPreset: blend_px={edge_blend_preset.blend_px:.2f}")
     print(f"cast_weight_label: {args.cast_weight_label:.2f}")
@@ -615,7 +672,8 @@ def _process(args: argparse.Namespace) -> int:
                         fg_anchors, bg_anchors, anchor_preset,
                         cfg,
                         args.cast_weight_label,
-                        edge_restore_preset, light_wrap_preset, edge_blend_preset,
+                        edge_restore_preset, light_wrap_preset,
+                        outer_halo_preset, edge_blend_preset,
                     )
                     out_name = (
                         f"{fg_path.stem}__{bg_path.stem}__{cfg.filename_tag}.jpg"
@@ -641,6 +699,8 @@ def _process(args: argparse.Namespace) -> int:
                     print(
                         f"    wrap_active={diag.light_wrap_active_pixel_ratio:.3f} "
                         f"wrap_shift={diag.light_wrap_color_shift_mean:.4f} "
+                        f"halo_active={diag.halo_active_pixel_ratio:.3f} "
+                        f"halo_shift={diag.halo_color_shift_mean:.4f} "
                         f"alpha_shift={diag.edge_blend_alpha_shift_mean:.4f}"
                     )
 
@@ -656,6 +716,7 @@ def _process(args: argparse.Namespace) -> int:
                             f"             restore={t['restore_edge']:.3f}s "
                             f"compose={t['compose']:.3f}s "
                             f"wrap={t['light_wrap']:.3f}s "
+                            f"halo={t['outer_halo']:.3f}s "
                             f"blend={t['edge_blend']:.3f}s"
                         )
                         print(
@@ -720,11 +781,19 @@ def main() -> int:
     )
     p.add_argument("--alpha-floor", type=float, default=0.1)
     p.add_argument("--thin-threshold", type=float, default=2.0)
-    # Stage 2: LightWrapPreset
+    # Stage 2: LightWrapPreset (매트 안쪽 띠)
     p.add_argument("--wrap-intensity", type=float, default=0.3)
     p.add_argument("--wrap-width", type=int, default=8)
     p.add_argument("--wrap-screen-ratio", type=float, default=0.65)
     p.add_argument("--wrap-chroma-damp", type=float, default=0.4)
+    # Stage 2: OuterHaloPreset (매트 바깥 띠, default OFF)
+    p.add_argument(
+        "--halo-intensity", type=float, default=0.0,
+        help="Outer halo 강도 (default 0.0 OFF). 컬러풀 BG에서만 의미.",
+    )
+    p.add_argument("--halo-width", type=int, default=8)
+    p.add_argument("--halo-screen-ratio", type=float, default=0.65)
+    p.add_argument("--halo-chroma-damp", type=float, default=0.40)
     # Stage 2: EdgeBlendPreset
     p.add_argument("--blend-px", type=float, default=0.8)
     args = p.parse_args()
