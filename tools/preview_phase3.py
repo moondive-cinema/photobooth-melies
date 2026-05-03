@@ -629,7 +629,7 @@ def _process(args: argparse.Namespace) -> int:
                     )
                 fg_uint8 = (fg_srgb * 255).astype(np.uint8)
                 t0 = time.perf_counter()
-                alpha = matter.extract(fg_uint8, threshold=0.0, refine=True)
+                alpha = matter.extract(fg_uint8, threshold=0.0)
                 totals_matting += time.perf_counter() - t0
                 matting_misses += 1
                 _save_alpha_cache(alpha_cache_path, alpha)

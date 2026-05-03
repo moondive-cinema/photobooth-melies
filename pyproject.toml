@@ -92,6 +92,9 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["validation"]
 pythonpath = ["src", "."]
+markers = [
+    "requires_model: 매팅 모델 가중치 다운로드/추론이 필요한 통합 테스트 (네트워크/디스크/메모리 소요)",
+]
 
 # ── ruff (선택) ──────────────────────────────────────────────────────────────
 [tool.ruff]

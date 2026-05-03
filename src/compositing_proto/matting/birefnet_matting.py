@@ -18,8 +18,9 @@ BiRefNet-HR-matting 모델을 사용하여 고해상도 알파 마스크를 생�
 성능 (RTX 4070 Ti Super, FP16):
     1024×1024: ~0.3s
     2048×2048: ~1.2s
+    # v1.1: HR-matting 1024 기준 재측정 필요 (이전 값은 BiRefNet general 2048 기준)
 
-v1.0 — 초기 구현
+v1.1 — 체크포인트 변경 (HR-matting) + 리사이즈 정확도 개선 + morph 후처리 제거 + resolution default 1024 (M1 환경 제약)
 """
 
 from __future__ import annotations
@@ -68,12 +69,12 @@ class BiRefNetMatter:
         fp16: FP16 추론 사용 여부 (CUDA에서만 적용).
     """
 
-    MODEL_ID_DEFAULT = "ZhengPeng7/BiRefNet"
+    MODEL_ID_DEFAULT = "ZhengPeng7/BiRefNet_HR-matting"
 
     def __init__(
         self,
         device: str = "auto",
-        resolution: int = 2048,
+        resolution: int = 1024,  # M1 MacBook 8GB RAM 제약. 부스 구축 후 GPU 환경에서는 2048 권장 (HR-matting native).
         model_id: str = MODEL_ID_DEFAULT,
         fp16: bool = True,
     ):
@@ -126,7 +127,6 @@ class BiRefNetMatter:
         self,
         image: np.ndarray,
         threshold: float = 0.5,
-        refine: bool = True,
     ) -> np.ndarray:
         """RGB 이미지에서 알파 매트 추출.
 
@@ -134,7 +134,6 @@ class BiRefNetMatter:
             image: HxWx3 uint8 또는 float32 [0,1] RGB
             threshold: 이진화 임계값 (0=soft matte, >0=hard edge)
                 0.0이면 soft matte 그대로 반환
-            refine: 후처리 (morphological cleanup) 적용 여부
 
         Returns:
             alpha: HxW float32 [0,1]
@@ -177,14 +176,17 @@ class BiRefNetMatter:
         else:
             pred = outputs
 
-        # sigmoid → [0,1]
-        pred = torch.sigmoid(pred)
+        # logit 상태에서 padded square 크기 보장 (모델 출력이 이미 그 크기면 no-op)
+        if pred.shape[-2:] != (self.resolution, self.resolution):
+            pred = F.interpolate(
+                pred,
+                size=(self.resolution, self.resolution),
+                mode="bilinear",
+                align_corners=False,
+            )
 
-        # 원본 크기로 리사이즈
-        pred = F.interpolate(
-            pred, size=(self.resolution, self.resolution),
-            mode="bilinear", align_corners=False,
-        )
+        # sigmoid는 보간 후에 (비선형이므로 순서가 정확도에 영향)
+        pred = torch.sigmoid(pred)
         elapsed = time.time() - t0
 
         # numpy로 변환
@@ -193,16 +195,13 @@ class BiRefNetMatter:
         # 정사각형 패딩 제거 → 원본 비율 복원
         alpha = _unpad_square(alpha, orig_h, orig_w)
 
-        # 원본 크기로 리사이즈
+        # 최종 원본 크기로 단일 리사이즈
         if alpha.shape != (orig_h, orig_w):
             alpha = cv2.resize(alpha, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
 
         # 후처리
         if threshold > 0:
             alpha = np.where(alpha > threshold, alpha, 0.0).astype(np.float32)
-
-        if refine:
-            alpha = _refine_alpha(alpha)
 
         alpha = np.clip(alpha, 0.0, 1.0).astype(np.float32)
 
@@ -280,22 +279,6 @@ def _unpad_square(alpha: np.ndarray, orig_h: int, orig_w: int) -> np.ndarray:
     x_off = (sq_size - new_w) // 2
 
     return alpha[y_off:y_off+new_h, x_off:x_off+new_w]
-
-
-def _refine_alpha(alpha: np.ndarray, morph_size: int = 3) -> np.ndarray:
-    """알파 매트 후처리: 작은 구멍 채우기 + 노이즈 제거.
-
-    보수적 후처리 — 디테일 손실 최소화.
-    """
-    # 작은 노이즈 제거 (very small opening)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (morph_size, morph_size))
-    # 내부 구멍 채우기 (small closing)
-    alpha_u8 = (alpha * 255).astype(np.uint8)
-    alpha_u8 = cv2.morphologyEx(alpha_u8, cv2.MORPH_CLOSE, kernel, iterations=1)
-    # 외부 노이즈 제거 (small opening)
-    alpha_u8 = cv2.morphologyEx(alpha_u8, cv2.MORPH_OPEN, kernel, iterations=1)
-
-    return alpha_u8.astype(np.float32) / 255.0
 
 
 # ── Skin Mask 생성 (MediaPipe 기반) ──────────────────────────────────────────
@@ -391,10 +374,10 @@ def main():
     parser = argparse.ArgumentParser(description="BiRefNet-HR Alpha Matte Extraction")
     parser.add_argument("input", help="입력 이미지 경로")
     parser.add_argument("-o", "--output", default=None, help="알파 마스크 출력 경로")
-    parser.add_argument("--resolution", type=int, default=2048, help="추론 해상도 (기본 2048)")
+    parser.add_argument("--resolution", type=int, default=1024,
+                        help="추론 해상도 (기본 1024 — M1 맥북 8GB 램 제약. GPU 환경에서는 2048 권장)")
     parser.add_argument("--device", default="auto", help="디바이스 (auto/cuda/cpu)")
     parser.add_argument("--threshold", type=float, default=0.0, help="이진화 임계값 (0=soft)")
-    parser.add_argument("--no-refine", action="store_true", help="후처리 비활성화")
     parser.add_argument("--skin-mask", default=None, help="스킨 마스크 출력 경로")
     parser.add_argument("--skin-method", default="ycrcb", choices=["ycrcb", "mediapipe"])
     args = parser.parse_args()
@@ -413,7 +396,6 @@ def main():
         args.input,
         output_path=args.output,
         threshold=args.threshold,
-        refine=not args.no_refine,
     )
 
     # 스킨 마스크
