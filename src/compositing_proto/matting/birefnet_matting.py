@@ -21,6 +21,10 @@ BiRefNet-HR-matting 모델을 사용하여 고해상도 알파 마스크를 생�
     # v1.1: HR-matting 1024 기준 재측정 필요 (이전 값은 BiRefNet general 2048 기준)
 
 v1.1 — 체크포인트 변경 (HR-matting) + 리사이즈 정확도 개선 + morph 후처리 제거 + resolution default 1024 (M1 환경 제약)
+
+v2.0 (2026-05-04): low-level matter로 TwoStageMatter에서 사용됨.
+단독 호출은 여전히 가능하며 빠른 추론용 (preview/experiment 도구).
+정밀 매팅은 TwoStageMatter 사용 권장.
 """
 
 from __future__ import annotations
