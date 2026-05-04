@@ -578,3 +578,49 @@ def edge_blend(
     alpha_out = alpha_f32 * (1.0 - inner_edge) + alpha_blurred * inner_edge
 
     return composite_out.astype(np.float32), alpha_out.astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 chain wrapper (Phase 7 compositor용)
+# ---------------------------------------------------------------------------
+
+
+def apply(
+    fg_linear: np.ndarray,
+    bg_linear: np.ndarray,
+    alpha: np.ndarray,
+    edge_restore: EdgeColorRestorePreset,
+    light_wrap_preset: LightWrapPreset,
+    outer_halo_preset: OuterHaloPreset,
+    edge_blend_preset: EdgeBlendPreset,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Stage 3 edge processing chain wrapper. Phase 7 compositor용.
+
+    순서 (phase3_4 §4.1과 동일):
+      1. restore_edge_color (despill, straight)
+      2. premul 전환 (× alpha)
+      3. compose_over
+      4. light_wrap
+      5. outer_halo (default OFF)
+      6. edge_blend (RGBA blur)
+
+    Args:
+        fg_linear: (H, W, 3) Linear RGB straight, [0, 1].
+        bg_linear: (H, W, 3) Linear RGB straight (BG fully opaque).
+        alpha: (H, W) float [0, 1].
+        edge_restore: EdgeColorRestorePreset.
+        light_wrap_preset: LightWrapPreset.
+        outer_halo_preset: OuterHaloPreset.
+        edge_blend_preset: EdgeBlendPreset.
+
+    Returns:
+        (composite_premul, alpha_out). edge_blend가 alpha를 함께 blur하므로
+        alpha_out은 입력 alpha와 다를 수 있음.
+    """
+    fg_restored = restore_edge_color(fg_linear, alpha, edge_restore)
+    fg_premul = fg_restored * alpha[..., np.newaxis]
+    composite = compose_over(fg_premul, bg_linear, alpha)
+    composite = light_wrap(composite, bg_linear, alpha, light_wrap_preset)
+    composite = outer_halo(composite, bg_linear, alpha, outer_halo_preset)
+    composite, alpha_out = edge_blend(composite, alpha, edge_blend_preset)
+    return composite, alpha_out

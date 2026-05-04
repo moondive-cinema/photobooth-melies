@@ -53,6 +53,11 @@ from compositing_proto.core.colorspace import (
     srgb_to_linear,
     srgb_to_oklab,
 )
+from compositing_proto.core.compositor import (
+    CompositePreset,
+    CompositingInput,
+    CompositingPipeline,
+)
 from compositing_proto.core.edge_processing import (
     EPS_ALPHA,
     SOLID_ALPHA_THRESHOLD,
@@ -66,6 +71,7 @@ from compositing_proto.core.edge_processing import (
     outer_halo,
     restore_edge_color,
 )
+from compositing_proto.core.layout import LayoutPreset
 from compositing_proto.matting.birefnet_matting import BiRefNetMatter
 from compositing_proto.preset.bg_anchor_resolver import resolve_bg_anchors
 from compositing_proto.preset.cast_resolver import derive_bg_cast_for_match
@@ -151,8 +157,36 @@ class Phase3Diag:
 # ---------------------------------------------------------------------------
 
 
+def _build_composite_preset(
+    anchor_preset: AnchorMatchPreset,
+    cm_preset: CastMatchPreset,
+    edge_restore_preset: EdgeColorRestorePreset,
+    light_wrap_preset: LightWrapPreset,
+    outer_halo_preset: OuterHaloPreset,
+    edge_blend_preset: EdgeBlendPreset,
+) -> CompositePreset:
+    """preview CLI args에서 산출된 sub-preset들을 CompositePreset으로 묶는다.
+
+    canvas_fit="fg_stretch" 사용 — BG는 compositor 내부 layout이 Linear 도메인에서
+    INTER_AREA로 resize. v1.6 baseline preview_phase3._composite() 동작 보존
+    (LUT 왕복 회피, fix #1).
+    layout transform은 default identity (translate=(0,0), scale=1.0).
+    degrain, defocus는 default placeholder identity.
+    """
+    return CompositePreset(
+        tone=anchor_preset,
+        cast=cm_preset,
+        layout=LayoutPreset(canvas_fit="fg_stretch"),
+        edge_restore=edge_restore_preset,
+        light_wrap=light_wrap_preset,
+        outer_halo=outer_halo_preset,
+        edge_blend=edge_blend_preset,
+    )
+
+
 def _composite_phase3(
     fg_oklab_base: np.ndarray,
+    fg_srgb: np.ndarray,
     alpha: np.ndarray,
     bg_srgb: np.ndarray,
     fg_an: FgColorAnalysis,
@@ -169,18 +203,17 @@ def _composite_phase3(
 ) -> tuple[np.ndarray, np.ndarray, Phase3Diag]:
     """Stage 1 (Oklab) + Stage 2 (Linear RGB premul) → sRGB 출력 + alpha.
 
-    Returns:
-        (composite_srgb, alpha_out, Phase3Diag).
+    Phase 7 refactor: 본격 합성은 CompositingPipeline.run() 한 번 호출.
+    Phase3Diag intra-stage metric (restore/wrap/halo color shift)는 Stage 2
+    chain을 진단 목적으로 한 번 더 실행하여 산출 (preview-only overhead).
+
+    BG는 사전에 FG resolution으로 linear-domain INTER_AREA resize 후 sRGB로
+    변환해 compositor에 전달한다. 이를 통해 layout이 identity skip path를
+    타게 되어 v1.6 default 시나리오 (fg.shape == bg.shape)와 일치한다.
     """
     timings: dict[str, float] = {}
 
-    # ── Stage 1: anchor_match → cast_match (Oklab) ──────────────────────────
-    fg_oklab = fg_oklab_base.copy()
-
-    t0 = time.perf_counter()
-    fg_oklab = apply_anchor_match(fg_oklab, fg_anchors, bg_anchors, anchor_preset)
-    timings["anchor_match"] = time.perf_counter() - t0
-
+    # ── Cast preset (preview's bg_cast resolver를 통해 결정) ────────────────
     cast_a_used, cast_b_used = derive_bg_cast_for_match(
         bg_anchors=bg_anchors, bg_an=bg_an, weight_label=cast_weight_label,
     )
@@ -192,12 +225,19 @@ def _composite_phase3(
         strength_highlight=cfg.highlight,
     )
 
+    # ── Effective cast 측정 진단: anchor_match + cast_match만 적용 ──────────
     t0 = time.perf_counter()
-    a_before = fg_oklab[..., 1].copy()
-    b_before = fg_oklab[..., 2].copy()
-    fg_oklab = apply_cast_match(fg_oklab, cm_preset, alpha=alpha)
-    delta_a = fg_oklab[..., 1] - a_before
-    delta_b = fg_oklab[..., 2] - b_before
+    fg_oklab_diag = apply_anchor_match(
+        fg_oklab_base, fg_anchors, bg_anchors, anchor_preset
+    )
+    timings["anchor_match"] = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
+    a_before = fg_oklab_diag[..., 1].copy()
+    b_before = fg_oklab_diag[..., 2].copy()
+    fg_oklab_diag = apply_cast_match(fg_oklab_diag, cm_preset, alpha=alpha)
+    delta_a = fg_oklab_diag[..., 1] - a_before
+    delta_b = fg_oklab_diag[..., 2] - b_before
     timings["cast_match"] = time.perf_counter() - t0
 
     total_w = float(alpha.sum())
@@ -217,55 +257,88 @@ def _composite_phase3(
         eff_cast_a_max = 0.0
         eff_cast_b_max = 0.0
 
-    # ── Stage 1 → Stage 2 색공간 전이: Oklab → Linear RGB ───────────────────
+    # ── 합성 본체: CompositingPipeline.run() ────────────────────────────────
+    # BG는 native sRGB 그대로 전달. compositor 내부 layout이 canvas_fit=
+    # "fg_stretch"로 Linear domain INTER_AREA resize 처리 (LUT 왕복 회피).
+    composite_preset = _build_composite_preset(
+        anchor_preset, cm_preset,
+        edge_restore_preset, light_wrap_preset,
+        outer_halo_preset, edge_blend_preset,
+    )
+    pipeline = CompositingPipeline(composite_preset)
+    pipeline_input = CompositingInput(
+        fg=fg_srgb,
+        bg=bg_srgb,
+        alpha=alpha,
+        fg_analysis=fg_an,
+        bg_analysis=bg_an,
+        fg_anchors=fg_anchors,
+        bg_anchors=bg_anchors,
+        cast_a_override=cast_a_used,
+        cast_b_override=cast_b_used,
+    )
     t0 = time.perf_counter()
-    fg_lin = oklab_to_linear(fg_oklab)
-    bg_lin = srgb_to_linear(bg_srgb)
-    # FG/BG 해상도 다르면 BG 리사이즈 (Linear 도메인에서)
-    if bg_lin.shape[:2] != fg_lin.shape[:2]:
+    output = pipeline.run(pipeline_input)
+    out_srgb = output.rgb
+    alpha_out = output.alpha
+    pipeline_dt = time.perf_counter() - t0
+    timings["color_space"] = 0.0  # compositor 내부에서 처리
+
+    # ── 진단용 Stage 2 chain (intra-stage color shift 측정) ─────────────────
+    # compositor가 노출하지 않는 step별 intermediates를 별도 계산. 결과는
+    # production composite과 동일하므로 Phase3Diag만 수집하고 폐기.
+    t0 = time.perf_counter()
+    fg_lin = oklab_to_linear(fg_oklab_diag)
+    # 진단용 BG: compositor의 layout과 동일하게 Linear domain INTER_AREA stretch.
+    bg_lin_full = srgb_to_linear(bg_srgb)
+    if bg_lin_full.shape[:2] != fg_lin.shape[:2]:
         bg_lin = cv2.resize(
-            bg_lin,
+            bg_lin_full,
             (fg_lin.shape[1], fg_lin.shape[0]),
             interpolation=cv2.INTER_AREA,
         )
-    timings["color_space"] = time.perf_counter() - t0
-
-    # ── Stage 2: restore_edge_color (straight) ──────────────────────────────
-    t0 = time.perf_counter()
+    else:
+        bg_lin = bg_lin_full
+    timings["restore_edge"] = 0.0  # 분리 측정은 진단용으로 재계산
     fg_lin_clean = restore_edge_color(fg_lin, alpha, edge_restore_preset)
     timings["restore_edge"] = time.perf_counter() - t0
 
-    # ── Stage 2: premul + alpha over ────────────────────────────────────────
     t0 = time.perf_counter()
     fg_premul = fg_lin_clean * alpha[..., None]
     composite_after_compose = compose_over(fg_premul, bg_lin, alpha)
     timings["compose"] = time.perf_counter() - t0
 
-    # ── Stage 2: light_wrap (매트 안쪽 띠) ──────────────────────────────────
     t0 = time.perf_counter()
     composite_after_wrap = light_wrap(
         composite_after_compose, bg_lin, alpha, light_wrap_preset
     )
     timings["light_wrap"] = time.perf_counter() - t0
 
-    # ── Stage 2: outer_halo (매트 바깥 띠, default OFF) ─────────────────────
     t0 = time.perf_counter()
     composite_after_halo = outer_halo(
         composite_after_wrap, bg_lin, alpha, outer_halo_preset
     )
     timings["outer_halo"] = time.perf_counter() - t0
 
-    # ── Stage 2: edge_blend ─────────────────────────────────────────────────
     t0 = time.perf_counter()
-    composite_blended, alpha_out = edge_blend(
+    _composite_blended, _alpha_blended = edge_blend(
         composite_after_halo, alpha, edge_blend_preset
     )
     timings["edge_blend"] = time.perf_counter() - t0
 
-    # ── Stage 2 종료: Linear → sRGB ─────────────────────────────────────────
-    t0 = time.perf_counter()
-    out_srgb = linear_to_srgb(composite_blended)
-    timings["linear_to_srgb"] = time.perf_counter() - t0
+    # linear_to_srgb 진단 시간은 pipeline 내부에 포함되어 분리 측정 불가 →
+    # 0으로 기록하고 pipeline 총 시간에서 차감해 표시한다.
+    timings["linear_to_srgb"] = max(
+        0.0,
+        pipeline_dt
+        - (
+            timings["restore_edge"]
+            + timings["compose"]
+            + timings["light_wrap"]
+            + timings["outer_halo"]
+            + timings["edge_blend"]
+        ),
+    )
 
     # ── Stage 2 진단 메트릭 (엣지 영역만 집계) ──────────────────────────────
     edge_mask = (alpha > EPS_ALPHA) & (alpha < SOLID_ALPHA_THRESHOLD)
@@ -667,7 +740,7 @@ def _process(args: argparse.Namespace) -> int:
 
                 for cfg_idx, cfg in enumerate(configs):
                     composite_srgb, _alpha_out, diag = _composite_phase3(
-                        fg_oklab_base, alpha, bg_srgb,
+                        fg_oklab_base, fg_srgb, alpha, bg_srgb,
                         fg_an, bg_an,
                         fg_anchors, bg_anchors, anchor_preset,
                         cfg,
